@@ -286,6 +286,13 @@ class Memory(Base):
         passive_deletes=True,
     )
 
+    @property
+    def source_agent_name(self) -> str | None:
+        """Source agent slug (e.g. ``claude``) for schema serialization."""
+        if self.source_agent is None:
+            return None
+        return self.source_agent.name
+
 
 class MemoryVersion(Base):
     """Immutable snapshot of a memory at a given version number."""
