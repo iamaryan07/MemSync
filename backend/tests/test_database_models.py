@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.models import (
+    Agent,
+    Event,
+    Memory,
+    MemoryRelation,
+    MemoryVersion,
+    Project,
+    Session,
+)
+
+EXPECTED_TABLES = {
+    "projects",
+    "agents",
+    "sessions",
+    "events",
+    "memories",
+    "memory_versions",
+    "memory_relations",
+}
+
+
+async def _get_agent(session: AsyncSession, name: str = "claude") -> Agent:
+    agent = await session.scalar(select(Agent).where(Agent.name == name))
+    assert agent is not None, f"Seeded agent {name!r} is missing"
+    return agent
+
+
+async def _create_project(session: AsyncSession, name: str = "Demo") -> Project:
+    project = Project(name=name, root_path=f"/tmp/{name.lower()}")
+    session.add(project)
+    await session.commit()
+    await session.refresh(project)
+    return project
+
+
+async def test_all_tables_extension_and_seed_agents_exist(db_session: AsyncSession) -> None:
+    tables = set(
+        (
+            await db_session.execute(
+                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+            )
+        ).scalars()
+    )
+    assert EXPECTED_TABLES <= tables
+    assert "alembic_version" in tables
+
+    extension_version = await db_session.scalar(
+        text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+    )
+    assert extension_version is not None
+
+    agent_names = (
+        await db_session.execute(select(Agent.name).order_by(Agent.name))
+    ).scalars().all()
+    assert list(agent_names) == ["claude", "codex"]
+
+
+async def test_project_session_event_jsonb_roundtrip(db_session: AsyncSession) -> None:
+    project = await _create_project(db_session, "Roundtrip")
+    assert isinstance(project.id, uuid.UUID)
+    assert project.created_at is not None
+    assert project.updated_at is not None
+
+    claude = await _get_agent(db_session, "claude")
+    session_row = Session(
+        project_id=project.id,
+        agent_id=claude.id,
+        external_session_id="ext-123",
+        session_metadata={"cwd": "/tmp/roundtrip", "nested": {"attempt": 2}},
+    )
+    db_session.add(session_row)
+    await db_session.commit()
+    await db_session.refresh(session_row)
+    assert session_row.id != project.id
+    assert session_row.session_metadata == {
+        "cwd": "/tmp/roundtrip",
+        "nested": {"attempt": 2},
+    }
+
+    event = Event(
+        event_id="evt_roundtrip_1",
+        project_id=project.id,
+        session_id=session_row.id,
+        agent_id=claude.id,
+        event_type="task_completed",
+        payload={
+            "task": "Implemented JWT authentication",
+            "files_changed": ["src/auth.js", "src/middleware.js"],
+        },
+        timestamp=datetime.now(timezone.utc),
+    )
+    db_session.add(event)
+    await db_session.commit()
+    await db_session.refresh(event)
+    assert event.payload["files_changed"] == ["src/auth.js", "src/middleware.js"]
+    assert event.timestamp.tzinfo is not None
+
+
+async def test_duplicate_event_id_is_rejected(db_session: AsyncSession) -> None:
+    project = await _create_project(db_session, "Dedup")
+    claude = await _get_agent(db_session, "claude")
+    base_kwargs = dict(
+        event_id="evt_dup_1",
+        project_id=project.id,
+        agent_id=claude.id,
+        event_type="task_completed",
+        payload={"task": "first"},
+        timestamp=datetime.now(timezone.utc),
+    )
+    db_session.add(Event(**base_kwargs))
+    await db_session.commit()
+
+    db_session.add(Event(**{**base_kwargs, "payload": {"task": "second"}}))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    count = await db_session.scalar(
+        select(func.count()).select_from(Event).where(Event.event_id == "evt_dup_1")
+    )
+    assert count == 1
+
+
+async def test_session_external_id_unique_with_nulls_allowed(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Sessions")
+    codex = await _get_agent(db_session, "codex")
+    project_id, codex_id = project.id, codex.id
+
+    first = Session(project_id=project_id, agent_id=codex_id, external_session_id="same")
+    db_session.add(first)
+    await db_session.commit()
+
+    db_session.add(
+        Session(project_id=project_id, agent_id=codex_id, external_session_id="same")
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    # PostgreSQL treats NULLs as distinct in unique constraints.
+    db_session.add_all(
+        [
+            Session(project_id=project_id, agent_id=codex_id, external_session_id=None)
+            for _ in range(2)
+        ]
+    )
+    await db_session.commit()
+
+
+async def test_project_root_path_unique(db_session: AsyncSession) -> None:
+    await _create_project(db_session, "UniquePath")
+
+    db_session.add(Project(name="Other", root_path="/tmp/uniquepath"))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+async def test_memory_embedding_optional_and_vector_roundtrip(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Vectors")
+
+    plain = Memory(
+        project_id=project.id,
+        title="No embedding",
+        content="Phase 1 memories have no embeddings.",
+        memory_type="note",
+    )
+    with_embedding = Memory(
+        project_id=project.id,
+        title="With embedding",
+        content="Prepared for Phase 2 semantic search.",
+        memory_type="architecture",
+        embedding=[0.1] * 1536,
+    )
+    db_session.add_all([plain, with_embedding])
+    await db_session.commit()
+    await db_session.refresh(plain)
+    await db_session.refresh(with_embedding)
+
+    assert plain.embedding is None
+    assert with_embedding.embedding is not None
+    assert len(with_embedding.embedding) == 1536
+    assert float(with_embedding.embedding[0]) == pytest.approx(0.1, abs=1e-6)
+
+
+async def test_memory_version_and_relation_constraints(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Constraints")
+    memory_a = Memory(project_id=project.id, title="A", content="A content", memory_type="note")
+    memory_b = Memory(project_id=project.id, title="B", content="B content", memory_type="note")
+    db_session.add_all([memory_a, memory_b])
+    await db_session.commit()
+    memory_a_id, memory_b_id = memory_a.id, memory_b.id
+
+    version = MemoryVersion(
+        memory_id=memory_a_id,
+        version=1,
+        title="A",
+        content="A content",
+        memory_type="note",
+    )
+    db_session.add(version)
+    await db_session.commit()
+
+    db_session.add(
+        MemoryVersion(
+            memory_id=memory_a_id,
+            version=1,
+            title="duplicate",
+            content="duplicate",
+            memory_type="note",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    db_session.add(
+        MemoryRelation(
+            from_memory_id=memory_a_id,
+            to_memory_id=memory_a_id,
+            relation_type="related_to",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    db_session.add(
+        MemoryRelation(
+            from_memory_id=memory_a_id,
+            to_memory_id=memory_b_id,
+            relation_type="related_to",
+        )
+    )
+    await db_session.commit()
+
+    db_session.add(
+        MemoryRelation(
+            from_memory_id=memory_a_id,
+            to_memory_id=memory_b_id,
+            relation_type="related_to",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+async def test_foreign_keys_are_enforced(db_session: AsyncSession) -> None:
+    claude = await _get_agent(db_session, "claude")
+    db_session.add(
+        Event(
+            event_id="evt_missing_project",
+            project_id=uuid.uuid4(),
+            agent_id=claude.id,
+            event_type="task_started",
+            payload={},
+            timestamp=datetime.now(timezone.utc),
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+async def test_deleting_project_cascades_to_related_records(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Cascade")
+    claude = await _get_agent(db_session, "claude")
+
+    session_row = Session(project_id=project.id, agent_id=claude.id)
+    db_session.add(session_row)
+    await db_session.commit()
+
+    event = Event(
+        event_id="evt_cascade_1",
+        project_id=project.id,
+        session_id=session_row.id,
+        agent_id=claude.id,
+        event_type="decision_recorded",
+        payload={"decision": "Use PostgreSQL"},
+        timestamp=datetime.now(timezone.utc),
+    )
+    db_session.add(event)
+    await db_session.commit()
+
+    memory_a = Memory(
+        project_id=project.id,
+        title="Decision A",
+        content="Use PostgreSQL",
+        memory_type="decision",
+        source_agent_id=claude.id,
+        source_event_id=event.id,
+    )
+    memory_b = Memory(
+        project_id=project.id,
+        title="Decision B",
+        content="Use pgvector later",
+        memory_type="decision",
+    )
+    db_session.add_all([memory_a, memory_b])
+    await db_session.commit()
+
+    db_session.add(
+        MemoryVersion(
+            memory_id=memory_a.id,
+            version=1,
+            title=memory_a.title,
+            content=memory_a.content,
+            memory_type=memory_a.memory_type,
+        )
+    )
+    db_session.add(
+        MemoryRelation(
+            from_memory_id=memory_a.id,
+            to_memory_id=memory_b.id,
+            relation_type="related_to",
+        )
+    )
+    await db_session.commit()
+
+    await db_session.delete(project)
+    await db_session.commit()
+
+    for model in (Session, Event, Memory, MemoryVersion, MemoryRelation):
+        remaining = await db_session.scalar(select(func.count()).select_from(model))
+        assert remaining == 0, f"{model.__name__} rows survived project deletion"
+
+    # Agents are global reference data and must not be removed.
+    agent_count = await db_session.scalar(select(func.count()).select_from(Agent))
+    assert agent_count == 2
