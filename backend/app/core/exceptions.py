@@ -17,3 +17,7 @@ class NotFoundError(MemSyncError):
 
 class ConflictError(MemSyncError):
     """Raised when an operation conflicts with existing data."""
+
+
+class InvalidDataError(MemSyncError):
+    """Raised when input is syntactically valid but inconsistent with stored data."""

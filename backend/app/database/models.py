@@ -214,6 +214,11 @@ class Event(Base):
     session: Mapped[Session | None] = relationship(back_populates="events")
     agent: Mapped[Agent] = relationship()
 
+    @property
+    def agent_name(self) -> str:
+        """Agent slug (e.g. ``claude``) for schema serialization."""
+        return self.agent.name
+
 
 class Memory(Base):
     """A piece of project knowledge shared across agents."""
