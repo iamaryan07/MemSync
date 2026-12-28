@@ -1,0 +1,30 @@
+[project]
+name = "memsync-workspace"
+version = "0.1.0"
+description = "MemSync - local-first shared memory engine for AI coding agents."
+requires-python = ">=3.11"
+dependencies = [
+    "memsync-backend",
+    "memsync-cli",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+]
+
+[tool.uv.workspace]
+members = ["backend", "cli"]
+
+[tool.uv.sources]
+memsync-backend = { workspace = true }
+memsync-cli = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+pythonpath = ["backend", "cli"]

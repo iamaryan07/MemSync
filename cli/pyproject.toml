@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memsync-cli"
+version = "0.1.0"
+description = "MemSync command line interface."
+requires-python = ">=3.11"
+dependencies = [
+    "memsync-backend",
+    "typer>=0.12",
+]
+
+[project.scripts]
+memsync = "memsync_cli.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["memsync_cli"]
