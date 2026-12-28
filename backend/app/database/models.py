@@ -164,6 +164,11 @@ class Session(Base):
     agent: Mapped[Agent] = relationship()
     events: Mapped[list[Event]] = relationship(back_populates="session", passive_deletes=True)
 
+    @property
+    def agent_name(self) -> str:
+        """Agent slug (e.g. ``claude``) for schema serialization."""
+        return self.agent.name
+
 
 class Event(Base):
     """A universal event emitted by an agent adapter."""
