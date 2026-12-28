@@ -17,12 +17,15 @@ import asyncpg
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.api.app import create_app
 from app.core.config import REPO_ROOT, get_settings, normalize_async_database_url
 from app.core.exceptions import ConfigurationError
-from app.database.connection import create_database_engine
+from app.database.connection import create_database_engine, get_db_session
 
 TEST_DATABASE_NAME = "memsync_test"
 _DB_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -131,3 +134,23 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
             await session.close()
             if transaction.is_active:
                 await transaction.rollback()
+
+
+@pytest.fixture
+def api_app(db_session: AsyncSession) -> FastAPI:
+    """FastAPI app whose DB dependency resolves to the test-scoped session."""
+    application = create_app()
+
+    async def _override_get_db_session() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    application.dependency_overrides[get_db_session] = _override_get_db_session
+    return application
+
+
+@pytest.fixture
+async def api_client(api_app: FastAPI) -> AsyncIterator[AsyncClient]:
+    """In-process HTTP client bound to the FastAPI app (no network socket)."""
+    transport = ASGITransport(app=api_app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        yield client

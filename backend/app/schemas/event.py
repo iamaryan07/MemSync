@@ -84,3 +84,15 @@ class EventRead(ORMBaseModel):
     payload: dict[str, Any]
     timestamp: datetime
     created_at: datetime
+
+
+class EventRecordResponse(BaseModel):
+    """Result of recording an event.
+
+    ``created`` is False when the submission was an idempotent duplicate of an
+    existing event (same ``event_id`` in the same project); ``event`` is the
+    originally stored event in that case.
+    """
+
+    event: EventRead
+    created: bool

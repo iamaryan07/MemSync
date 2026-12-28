@@ -1,0 +1,92 @@
+"""Memory and project-context endpoints."""
+
+from __future__ import annotations
+
+import uuid
+
+from fastapi import APIRouter, Depends, Query, Response, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.connection import get_db_session
+from app.database.models import Memory
+from app.schemas.context import ProjectContext
+from app.schemas.memory import MemoryCreate, MemoryRead, MemoryType, MemoryUpdate
+from app.services import memory_service
+
+router = APIRouter(tags=["memories"])
+
+
+@router.post("/memories", response_model=MemoryRead, status_code=status.HTTP_201_CREATED)
+async def create_memory(
+    payload: MemoryCreate,
+    db: AsyncSession = Depends(get_db_session),
+) -> Memory:
+    return await memory_service.create_memory(db, payload)
+
+
+@router.get("/memories/{memory_id}", response_model=MemoryRead)
+async def get_memory(
+    memory_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db_session),
+) -> Memory:
+    return await memory_service.get_memory(db, memory_id)
+
+
+@router.patch("/memories/{memory_id}", response_model=MemoryRead)
+async def update_memory(
+    memory_id: uuid.UUID,
+    payload: MemoryUpdate,
+    db: AsyncSession = Depends(get_db_session),
+) -> Memory:
+    return await memory_service.update_memory(db, memory_id, payload)
+
+
+@router.delete("/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_memory(
+    memory_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await memory_service.delete_memory(db, memory_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/projects/{project_id}/memories/search", response_model=list[MemoryRead])
+async def search_memory(
+    project_id: uuid.UUID,
+    q: str = Query(min_length=1, description="Case-insensitive search terms"),
+    memory_type: MemoryType | None = None,
+    limit: int = Query(
+        default=memory_service.DEFAULT_SEARCH_LIMIT,
+        ge=1,
+        le=memory_service.MAX_SEARCH_LIMIT,
+    ),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[Memory]:
+    return await memory_service.search_memory(
+        db, project_id, q, memory_type=memory_type, limit=limit
+    )
+
+
+@router.get("/projects/{project_id}/context", response_model=ProjectContext)
+async def get_project_context(
+    project_id: uuid.UUID,
+    memory_limit: int = Query(
+        default=memory_service.DEFAULT_CONTEXT_MEMORIES,
+        ge=1,
+        le=memory_service.MAX_CONTEXT_MEMORIES,
+    ),
+    event_limit: int = Query(
+        default=memory_service.DEFAULT_CONTEXT_EVENTS,
+        ge=0,
+        le=memory_service.MAX_CONTEXT_EVENTS,
+    ),
+    memory_type: MemoryType | None = None,
+    db: AsyncSession = Depends(get_db_session),
+) -> ProjectContext:
+    return await memory_service.get_project_context(
+        db,
+        project_id,
+        memory_limit=memory_limit,
+        event_limit=event_limit,
+        memory_type=memory_type,
+    )
