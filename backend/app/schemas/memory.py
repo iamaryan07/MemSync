@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.common import ORMBaseModel
 
@@ -72,9 +74,27 @@ class MemoryRead(ORMBaseModel):
     content: str
     memory_type: MemoryType
     source_agent_id: uuid.UUID | None
-    source_agent: str | None = Field(
-        validation_alias=AliasChoices("source_agent_name", "source_agent")
-    )
+    source_agent: str | None
     source_event_id: uuid.UUID | None
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_orm(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return data
+        # Map the ORM helper onto the plain schema field so JSON schema,
+        # serialization and validation all use ``source_agent``.
+        return {
+            "id": data.id,
+            "project_id": data.project_id,
+            "title": data.title,
+            "content": data.content,
+            "memory_type": data.memory_type,
+            "source_agent_id": data.source_agent_id,
+            "source_agent": data.source_agent_name,
+            "source_event_id": data.source_event_id,
+            "created_at": data.created_at,
+            "updated_at": data.updated_at,
+        }

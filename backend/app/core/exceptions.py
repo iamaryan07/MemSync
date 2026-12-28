@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
+
+#: Infrastructure failures that mean the database cannot be reached or used.
+DATABASE_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    OperationalError,
+    InterfaceError,
+    SATimeoutError,
+    OSError,
+    TimeoutError,
+)
+
 
 class MemSyncError(Exception):
     """Base class for all MemSync domain errors."""

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.common import ORMBaseModel
 
@@ -79,11 +80,31 @@ class EventRead(ORMBaseModel):
     project_id: uuid.UUID
     session_id: uuid.UUID | None
     agent_id: uuid.UUID
-    agent: str = Field(validation_alias=AliasChoices("agent_name", "agent"))
+    agent: str
     event_type: EventType
     payload: dict[str, Any]
     timestamp: datetime
     created_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_orm(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return data
+        # Map the ORM relationship helper onto the plain schema field so JSON
+        # schema, serialization and validation all use ``agent``.
+        return {
+            "id": data.id,
+            "event_id": data.event_id,
+            "project_id": data.project_id,
+            "session_id": data.session_id,
+            "agent_id": data.agent_id,
+            "agent": data.agent_name,
+            "event_type": data.event_type,
+            "payload": data.payload,
+            "timestamp": data.timestamp,
+            "created_at": data.created_at,
+        }
 
 
 class EventRecordResponse(BaseModel):

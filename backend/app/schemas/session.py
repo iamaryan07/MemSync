@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.common import ORMBaseModel
 
@@ -53,12 +54,30 @@ class SessionRead(ORMBaseModel):
     id: uuid.UUID
     project_id: uuid.UUID
     agent_id: uuid.UUID
-    agent: str = Field(validation_alias=AliasChoices("agent_name", "agent"))
+    agent: str
     external_session_id: str | None
     started_at: datetime
     ended_at: datetime | None
-    metadata: dict[str, Any] = Field(
-        validation_alias=AliasChoices("session_metadata", "metadata")
-    )
+    metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_orm(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return data
+        # Map ORM helper attributes onto plain schema field names so JSON
+        # schema, serialization and validation all agree on ``agent``/``metadata``.
+        return {
+            "id": data.id,
+            "project_id": data.project_id,
+            "agent_id": data.agent_id,
+            "agent": data.agent_name,
+            "external_session_id": data.external_session_id,
+            "started_at": data.started_at,
+            "ended_at": data.ended_at,
+            "metadata": data.session_metadata,
+            "created_at": data.created_at,
+            "updated_at": data.updated_at,
+        }

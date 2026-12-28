@@ -11,10 +11,9 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import InterfaceError, OperationalError
-from sqlalchemy.exc import TimeoutError as SATimeoutError
 
 from app.core.exceptions import (
+    DATABASE_EXCEPTIONS,
     ConfigurationError,
     ConflictError,
     InvalidDataError,
@@ -24,15 +23,6 @@ from app.core.exceptions import (
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
-
-#: Infrastructure failures that mean the database cannot be reached or used.
-DATABASE_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    OperationalError,
-    InterfaceError,
-    SATimeoutError,
-    OSError,
-    TimeoutError,
-)
 
 
 def _error(status_code: int, detail: str) -> JSONResponse:
