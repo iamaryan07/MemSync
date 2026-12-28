@@ -33,3 +33,7 @@ class ConflictError(MemSyncError):
 
 class InvalidDataError(MemSyncError):
     """Raised when input is syntactically valid but inconsistent with stored data."""
+
+
+class IntegrationError(MemSyncError):
+    """Raised when an agent integration configuration cannot be read, written or verified."""

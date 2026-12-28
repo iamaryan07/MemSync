@@ -17,6 +17,7 @@ import logging
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from pydantic import Field, field_validator
@@ -47,6 +48,18 @@ def _resolve_env_files() -> tuple[Path, ...]:
     return (root_env, cwd_env)
 
 
+def get_env_file_path() -> Path:
+    """Return the .env file that ``memsync init`` should create/update.
+
+    An explicit ``MEMSYNC_ENV_FILE`` always wins; otherwise the repository-root
+    ``.env`` is used (the same file Docker Compose reads).
+    """
+    explicit = os.environ.get("MEMSYNC_ENV_FILE")
+    if explicit:
+        return Path(explicit).expanduser()
+    return REPO_ROOT / ".env"
+
+
 def normalize_async_database_url(url: str) -> str:
     """Validate a PostgreSQL URL and ensure the asyncpg driver is selected."""
     try:
@@ -62,16 +75,26 @@ def normalize_async_database_url(url: str) -> str:
     return parsed.render_as_string(hide_password=False)
 
 
+_UNSET: Any = object()
+
+
 class Settings(BaseSettings):
     """Runtime settings for the MemSync backend and CLI."""
 
     model_config = SettingsConfigDict(
-        env_file=_resolve_env_files(),
+        env_file=None,
         env_file_encoding="utf-8",
         extra="ignore",
         populate_by_name=True,
         case_sensitive=False,
     )
+
+    def __init__(self, _env_file: Any = _UNSET, **values: Any) -> None:
+        # Resolve `.env` candidates on every instantiation (not at import time)
+        # so MEMSYNC_ENV_FILE / cwd changes and test isolation work correctly.
+        if _env_file is _UNSET:
+            _env_file = _resolve_env_files()
+        super().__init__(_env_file=_env_file, **values)
 
     database_url: str | None = Field(default=None, validation_alias="MEMSYNC_DATABASE_URL")
     postgres_user: str | None = Field(default=None, validation_alias="POSTGRES_USER")

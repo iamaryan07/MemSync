@@ -118,6 +118,25 @@ def test_env_file_loading_and_env_override(
     assert overridden.postgres_password == "envpass"
 
 
+def test_memsync_env_file_override_is_resolved_per_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_config_env(monkeypatch)
+    env_file = tmp_path / "custom.env"
+    env_file.write_text(
+        "POSTGRES_USER=customuser\n"
+        "POSTGRES_PASSWORD=custompass\n"
+        "POSTGRES_DB=customdb\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MEMSYNC_ENV_FILE", str(env_file))
+
+    settings = Settings()
+
+    assert settings.postgres_user == "customuser"
+    assert settings.postgres_db == "customdb"
+
+
 def test_config_dir_can_be_overridden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

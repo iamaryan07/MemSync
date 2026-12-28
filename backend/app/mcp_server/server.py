@@ -39,6 +39,15 @@ logger = get_logger(__name__)
 
 SessionScopeProvider = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
+#: The exact MCP tools exposed by MemSync, in registration order.
+TOOL_NAMES: tuple[str, ...] = (
+    "get_project_context",
+    "search_memory",
+    "save_memory",
+    "record_event",
+    "get_recent_activity",
+)
+
 SERVER_INSTRUCTIONS = (
     "MemSync is a local-first shared memory engine for coding agents. All tools are "
     "scoped to a registered project UUID. Use get_project_context or search_memory to "
@@ -277,4 +286,4 @@ def main() -> None:
     server.run("stdio")
 
 
-__all__ = ["SessionScopeProvider", "create_mcp_server", "main"]
+__all__ = ["SessionScopeProvider", "TOOL_NAMES", "create_mcp_server", "main"]
