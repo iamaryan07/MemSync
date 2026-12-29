@@ -258,7 +258,7 @@ def run_with_db(
         return asyncio.run(_runner())
     except MemSyncError:
         raise
-    except (DATABASE_EXCEPTIONS, SQLAlchemyError, asyncpg.PostgresError) as exc:
+    except (*DATABASE_EXCEPTIONS, SQLAlchemyError, asyncpg.PostgresError) as exc:
         raise DatabaseOperationError(
             "Database operation failed. Check that PostgreSQL is running "
             "(`docker compose up -d`), configured correctly and migrated "

@@ -4,11 +4,37 @@
 
 MemSync is a local-first, agent-independent memory layer for AI coding
 assistants such as Claude Code and OpenAI Codex. Project knowledge is stored in
-a local PostgreSQL database (with pgvector for future semantic search) and
-shared through a FastAPI service, an MCP server and a CLI.
+a local PostgreSQL 17 database (with pgvector reserved for future semantic
+search) and shared through a FastAPI service, a standalone MCP server and a
+CLI. Knowledge saved while using one assistant can be retrieved by another
+without repeating project context.
 
-> Phase 1 is under active implementation. Full setup and usage instructions
-> will be completed as part of the final milestone.
+Phase 1 focuses on reliable capture, storage and retrieval. Memory extraction
+and search are deterministic and explicit; no LLM calls, external APIs,
+telemetry or frontend are required.
+
+## What Phase 1 includes
+
+- **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
+  with a persistent Docker volume. Schema managed by Alembic (7 tables).
+- **Universal event system** with validation, normalization, project/session
+  association, race-safe duplicate prevention (`event_id` unique) and secret
+  redaction before persistence.
+- **Deterministic memory management**: create, get, update, delete, search and
+  bounded project context, with provenance and version history.
+- **FastAPI REST API** (optional for basic usage) with consistent error mapping
+  and credential-free error responses.
+- **MCP server** over stdio exposing exactly five service-backed tools:
+  `get_project_context`, `search_memory`, `save_memory`, `record_event`,
+  `get_recent_activity`.
+- **Typer CLI** for initialization, database setup/status, project registration,
+  agent connection/verification, status and diagnostics.
+- **Claude Code and Codex integrations**: verified user-scope MCP server
+  configuration plus real lifecycle hook wiring, with agent-specific details
+  isolated in adapters and integration modules.
+- **Automated tests** covering services, API, MCP protocol (including a real
+  stdio subprocess), CLI, both adapters/hook runners, integration config
+  writers and the Phase 1 acceptance workflows (Tests 1–7).
 
 ## Stack
 
@@ -17,3 +43,583 @@ shared through a FastAPI service, an MCP server and a CLI.
 - Official Python MCP SDK (stdio transport)
 - Typer CLI
 - Pytest
+- Git CLI for repository root resolution
+
+## Requirements
+
+- Python 3.11+
+- [uv](https://docs.astral.sh/uv/) (recommended workspace manager)
+- Docker and Docker Compose
+- Git
+- Optional: Claude Code and/or Codex CLI to use the agent integrations
+
+### Windows / WSL note
+
+The generated Claude Code and Codex configuration points at the absolute path
+of the Python environment that ran `memsync connect` (for example
+`/home/you/MemSync/.venv/bin/memsync-mcp`). When MemSync is installed inside
+WSL, start Claude Code and Codex **inside the same WSL environment** so they
+can launch those commands. `memsync connect` prints a reminder when it detects
+WSL from Linux; it does not translate paths between WSL and Windows.
+
+## Quick start
+
+```bash
+git clone https://github.com/iamaryan07/MemSync.git
+cd MemSync
+
+# 1. Install the workspace (backend, CLI, tests).
+uv sync
+
+# 2. Initialize local configuration. This creates a private .env with a random
+#    local database password and ~/.memsync/config.json (non-secret settings).
+uv run memsync init
+
+# 3. Start PostgreSQL 17 + pgvector and apply migrations.
+docker compose up -d
+uv run memsync db setup
+uv run memsync db status
+
+# 4. Register a project (use --path for another repository).
+uv run memsync project init --path /path/to/your/project
+
+# 5. Connect and verify agent integrations.
+uv run memsync connect claude
+uv run memsync connect codex
+
+# 6. Inspect overall health.
+uv run memsync status
+uv run memsync doctor
+```
+
+`uv run` must be executed from the MemSync repository root. If you prefer plain
+`memsync ...` commands, activate the virtual environment or put
+`MemSync/.venv/bin` on your `PATH`.
+
+If you prefer to create `.env` manually, copy `.env.example` and set
+`POSTGRES_PASSWORD` to a strong local value before running `docker compose up
+-d`. If an existing PostgreSQL volume was initialized with different
+credentials, either update `.env` to match the volume or reset the local
+development volume with `docker compose down -v` (this deletes local MemSync
+data).
+
+## CLI reference
+
+| Command | Purpose |
+|---|---|
+| `memsync init` | Create `.env` and `~/.memsync/config.json` if missing, then report database readiness and next steps. Never overwrites an existing `.env`. |
+| `memsync db setup` | Apply Alembic migrations (`upgrade head`) and report the resulting schema revision. |
+| `memsync db status` | Show database connectivity and schema status (exit `1` when not ready). |
+| `memsync project init [--path PATH] [--name NAME] [--description TEXT]` | Register a repository root (resolved to its Git top-level directory when inside a Git repository) and print its project UUID. |
+| `memsync project list` | List registered projects with IDs and root paths. |
+| `memsync connect claude` | Write and verify the Claude Code user-scope MCP server entry and hook entries. |
+| `memsync connect codex` | Write and verify the Codex user-scope MCP server entry and hook entries, and print the Codex `/hooks` trust reminder. |
+| `memsync status` | Show local config, database/schema, project counts, current-directory project, and Claude/Codex integration summaries. |
+| `memsync doctor` | Run diagnostics for config, environment file, database connection/schema, MCP stdio handshake + 5 tools, agent MCP configs and agent hook commands. |
+| `memsync version` | Print the CLI version. |
+
+Connection commands never claim success unless verification actually succeeds:
+`connect` writes the configuration atomically (mode `0600`), starts the
+configured MCP server over stdio and checks the handshake plus exact five-tool
+list, and runs each hook command with `--self-test`. Unrelated existing
+configuration is preserved, existing MemSync entries are replaced
+idempotently, and the previous file contents are restored if verification
+fails. Failures print clear, credential-free messages without tracebacks.
+
+## Configuration
+
+Settings are loaded with this precedence (highest first):
+
+1. Process environment variables.
+2. `.env` in the current working directory.
+3. `.env` at the MemSync repository root.
+4. Non-secret defaults (local API host/port, log level, config directory).
+
+Set `MEMSYNC_ENV_FILE` to load a single explicit `.env` file instead of the
+cwd/repository lookup. Database credentials belong only in environment
+variables or `.env`; nothing secret is written to `~/.memsync/config.json` or
+logged.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MEMSYNC_DATABASE_URL` | — | Explicit async PostgreSQL URL, e.g. `postgresql+asyncpg://user:pass@127.0.0.1:5432/memsync`. Takes precedence over `POSTGRES_*`. |
+| `POSTGRES_USER` | — (required without URL) | PostgreSQL user used by Docker Compose and MemSync. |
+| `POSTGRES_PASSWORD` | — (required without URL) | PostgreSQL password. Never hardcode or commit it. |
+| `POSTGRES_DB` | — (required without URL) | PostgreSQL database name. |
+| `POSTGRES_HOST` | `127.0.0.1` | PostgreSQL host. |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port. |
+| `MEMSYNC_API_HOST` | `127.0.0.1` | FastAPI bind host. |
+| `MEMSYNC_API_PORT` | `8000` | FastAPI bind port. |
+| `MEMSYNC_API_URL` | `http://127.0.0.1:8000` | Local API URL stored as non-secret CLI metadata. |
+| `MEMSYNC_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`–`CRITICAL`); logs go to stderr. |
+| `MEMSYNC_CONFIG_DIR` | `~/.memsync` | Directory for the non-secret CLI `config.json`. |
+| `MEMSYNC_ENV_FILE` | — | Explicit `.env` file path used by MemSync and embedded into generated MCP/hook commands when set. |
+| `MEMSYNC_TEST_DATABASE_URL` | derived `memsync_test` | Optional pytest database URL; the database name must end with `_test` because the suite recreates it. |
+
+Docker Compose binds PostgreSQL to `127.0.0.1:${POSTGRES_PORT:-5432}:5432` and
+stores data in the named volume `memsync_pgdata`.
+
+## Architecture and data flow
+
+```text
+Claude Code hooks ──> memsync-hook claude ──┐
+Codex hooks       ──> memsync-hook codex  ──┤
+                                            ├─> Agent adapter (Claude/Codex)
+Claude/Codex MCP client ──> memsync-mcp ────┤       │
+                                            │       ▼
+Optional HTTP client ──> FastAPI app ───────┼─> Service layer (project/session/event/memory)
+                                            │       │
+CLI (memsync) ──────────────────────────────┘       ▼
+                                             PostgreSQL 17 + pgvector
+```
+
+- **Agent adapters** (`backend/app/agents/`) translate agent-specific hook
+  payloads into the universal event format. Agent-specific code stays inside
+  the adapters; the core engine knows only the universal format.
+- **Hook bridge** (`memsync-hook`) reads one JSON payload from stdin,
+  translates and persists useful events, optionally emits one JSON object on
+  stdout (`SessionStart` context injection), sends diagnostics to stderr, and
+  always fails non-blockingly with exit `1` (never `2`, which Claude Code
+  treats as blocking).
+- **MCP server** is a separate stdio process (`memsync-mcp`). Its stdout
+  carries only MCP JSON-RPC; logging goes to stderr. Every tool calls the
+  service layer in its own session/transaction; it shares no HTTP server state.
+- **FastAPI** exposes the same service layer over HTTP for optional REST use.
+- **Services** own validation, normalization, secret redaction, transactions,
+  duplicate prevention and project isolation. Routes, MCP tools, CLI commands
+  and hooks do not bypass them.
+
+### Database schema
+
+The initial Alembic migration creates seven tables:
+
+1. `projects` — registered projects with optional unique Git root path.
+2. `agents` — seeded `claude` and `codex` agent rows.
+3. `sessions` — project- and agent-scoped sessions with optional external ID.
+4. `events` — universal events with globally unique `event_id`, JSONB payload
+   and timestamp.
+5. `memories` — explicit project memories with type and optional source
+   agent/event provenance.
+6. `memory_versions` — immutable snapshots created on memory creation/update.
+7. `memory_relations` — version/schema support for future memory linking
+   (relations API is not part of Phase 1).
+
+Vector column support is present for future semantic retrieval, but embeddings
+are not generated or required in Phase 1.
+
+### Universal events and privacy
+
+Supported event types:
+
+`session_started`, `session_ended`, `task_started`, `task_completed`,
+`file_modified`, `decision_recorded`, `error_encountered`, `error_resolved`,
+`git_change`.
+
+Only useful lifecycle facts are captured; raw terminal output, prompts and
+full file contents are not. Obvious secrets (API keys, tokens, password
+assignments, credential-bearing URLs) are redacted before events and memories
+are saved, and error/log output is redacted and credential-free. No provider
+authentication tokens are intercepted, stored or reused. The optional FastAPI
+server and MCP stdio server have no authentication layer, so keep the API bound
+to `127.0.0.1` (the default) and treat local database credentials and `.env` as
+private files.
+
+## MCP server
+
+The MCP server is launched as `memsync-mcp` (installed console script) or
+`python -m app.mcp_server` from the `backend` directory. It speaks MCP over
+stdio and is intentionally separate from the FastAPI HTTP server.
+
+| Tool | Key inputs | Result |
+|---|---|---|
+| `get_project_context` | `project_id` (required); optional `memory_limit` 1–200 (default 50), `event_limit` 0–100 (default 10), `memory_type` | `{project, memories, recent_events, counts}` scoped to one project |
+| `search_memory` | `project_id`, `query` (required); optional `memory_type`, `limit` 1–100 (default 20) | `{project_id, query, count, memories}` — deterministic case-insensitive substring matching where every whitespace-separated query term must match the title or content; newest updated first |
+| `save_memory` | `project_id`, `title`, `content` (required); optional `memory_type` (default `note`), `source_agent`, `source_event_id` | Full memory object with provenance; secrets redacted |
+| `record_event` | `project_id`, `agent`, `event_type` (required); optional `payload`, `event_id`, `session_id`, `timestamp` | `{event, created}`; duplicate `event_id` in the same project returns the original event with `created: false` |
+| `get_recent_activity` | `project_id` (required); optional `limit` 1–500 (default 20), `event_type`, `agent`, `session_id` | `{project_id, count, events}` newest first |
+
+All tools require an existing registered project UUID. Tool failures are
+returned as structured MCP tool errors with readable, secret-free messages.
+
+### Verified MCP configuration examples
+
+Both examples assume MemSync is installed at `/home/you/MemSync`; replace paths
+with the absolute path of your checkout. `memsync connect claude` and
+`memsync connect codex` generate the exact entries for your machine, including
+correct path quoting and escaping.
+
+**Claude Code** — user-scope `~/.claude.json` (or
+`$CLAUDE_CONFIG_DIR/.claude.json`; verified against Claude Code 2.1.224):
+
+```json
+{
+  "mcpServers": {
+    "memsync": {
+      "type": "stdio",
+      "command": "/home/you/MemSync/.venv/bin/memsync-mcp",
+      "args": [],
+      "env": {
+        "MEMSYNC_ENV_FILE": "/home/you/MemSync/.env"
+      }
+    }
+  }
+}
+```
+
+**Codex** — user-scope `$CODEX_HOME/config.toml` (default
+`~/.codex/config.toml`; verified against codex-cli 0.163.0). Codex uses TOML
+tables, not the Claude JSON shape:
+
+```toml
+[mcp_servers.memsync]
+command = "/home/you/MemSync/.venv/bin/memsync-mcp"
+args = []
+
+[mcp_servers.memsync.env]
+"MEMSYNC_ENV_FILE" = "/home/you/MemSync/.env"
+```
+
+If `MEMSYNC_ENV_FILE` is not set when running `connect`, the Claude `env`
+object is empty and Codex omits the `[mcp_servers.memsync.env]` table; MemSync
+then loads `.env` from the working directory or repository root at runtime.
+Use absolute paths for `command`; `connect` does this automatically.
+
+## Claude Code integration
+
+`memsync connect claude` updates these user-scope files, preserving unrelated
+settings:
+
+- `$CLAUDE_CONFIG_DIR/.claude.json` (or `~/.claude.json`) — MCP server entry.
+- `$CLAUDE_CONFIG_DIR/settings.json` (or `~/.claude/settings.json`) — hooks.
+
+Hooks use exec-form command handlers (`command` + `args`, verified against
+Claude Code 2.1.224). The generated hook structure is:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook",
+            "args": ["claude"],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook",
+            "args": ["claude"],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook",
+            "args": ["claude"],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook",
+            "args": ["claude"],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook",
+            "args": ["claude"],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+If `connect` ran with `MEMSYNC_ENV_FILE` set, `args` starts with
+`["--env-file", "/absolute/path/.env"]` before `"claude"` so hook processes
+load the same credentials. If the console script is unavailable, `connect`
+falls back to `python -m app.agents.claude_hook`.
+
+Claude adapter mapping (verified against Claude Code 2.1.224 hook payloads):
+
+| Hook event | Captured universal event |
+|---|---|
+| `SessionStart` | `session_started` (with source/model if present) + injected bounded project context |
+| `PostToolUse` for `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_modified` with file path and tool name (no file content) |
+| `PostToolUseFailure` for `Bash` (non-interrupt) | `error_encountered` with bounded, redacted error text and tool name |
+| `Stop` | `task_completed` with bounded, redacted summary |
+| `SessionEnd` | `session_ended` with reason |
+
+After connecting, restart Claude Code and verify with `claude mcp get memsync`
+or `/mcp`.
+
+## Codex integration
+
+`memsync connect codex` updates these user-scope files, preserving unrelated
+settings:
+
+- `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) — MCP server table.
+- `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) — hooks.
+
+Codex hooks were verified against codex-cli 0.163.0 and the official hooks
+documentation. Top-level keys are limited to `description` (optional) and
+`hooks`. Handlers use `type: "command"` with a **shell command string** in
+`command` (no `args` key) and a timeout in seconds:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook codex",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook codex",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/MemSync/.venv/bin/memsync-hook codex",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`connect` writes the command with proper shell quoting (`shlex.join` on POSIX,
+`list2cmdline` on Windows) and includes `--env-file <path> codex` when
+`MEMSYNC_ENV_FILE` is set. Codex caps `SessionEnd` hook timeouts at 3 seconds,
+so MemSync uses 3. Codex also does not execute non-managed hooks until the
+developer reviews and trusts them.
+
+**Required trust step:** after `memsync connect codex`, restart Codex, open
+`/hooks`, review the MemSync hooks, and trust them. Until then the hooks are
+configured but will not run. `memsync status` reports the hook configuration,
+`memsync doctor` verifies the hook command and reminds you to review and trust
+the hooks in Codex `/hooks`, and `memsync connect codex` prints the same
+reminder; MemSync intentionally does not forge Codex's internal hook trust
+state.
+
+Codex adapter mapping:
+
+| Hook event | Captured universal event |
+|---|---|
+| `SessionStart` | `session_started` (with source/model if present) + injected bounded project context |
+| `PostToolUse` for `apply_patch` | `file_modified` with the list of added/updated/deleted/moved paths extracted from patch headers; patch contents are never stored |
+| `Stop` | `task_completed` with bounded, redacted summary (deterministic per turn when `turn_id` is present) |
+| `SessionEnd` | `session_ended` with reason |
+
+After connecting, restart Codex and verify with `codex mcp list` or `/mcp` (and
+complete the `/hooks` trust step above).
+
+## Memory sharing workflow
+
+1. In a project registered with `memsync project init`, start Claude Code
+   (or use the MemSync API/MCP tools) and save a memory:
+   `save_memory(project_id, title="Auth decision", content="Use JWT httpOnly cookies", memory_type="decision")`.
+   Claude hooks also capture lifecycle/file events automatically.
+2. Switch to Codex. Its configured MemSync MCP server exposes
+   `get_project_context` and `search_memory` for the same registered project
+   UUID (hooks auto-register the project from the Git root when a session
+   starts).
+3. Codex calls `get_project_context(project_id)` or searches for the topic and
+   receives the memory saved by Claude, without sharing provider credentials or
+   conversation transcripts.
+
+Both agents talk to the same local PostgreSQL database through MemSync's
+service layer. Projects, sessions, events and memories are isolated by project
+UUID.
+
+## Optional FastAPI server
+
+Basic functionality works without running HTTP. To run the optional REST API:
+
+```bash
+uv run python -m app.main
+# or: uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Base path: `/api/v1` (interactive docs at `/docs` while the server runs).
+
+- `GET /api/v1/health` — database connectivity check (`503` when unavailable).
+- `POST /projects`, `GET /projects`, `GET /projects/{project_id}`
+- `POST /sessions`, `GET /sessions/{session_id}`,
+  `GET /projects/{project_id}/sessions`
+- `POST /events`, `GET /events/{event_id}` (internal UUID or external
+  `event_id`), `GET /projects/{project_id}/events`
+- `POST /memories`, `GET /memories/{memory_id}`,
+  `PATCH /memories/{memory_id}`, `DELETE /memories/{memory_id}`
+- `GET /projects/{project_id}/memories/search?q=...`
+- `GET /projects/{project_id}/context`
+
+`POST /events` returns `201` with `{"event": ..., "created": true}` on first
+insert and `200` with `created: false` for an idempotent duplicate; reuse of an
+`event_id` from another project returns `409`. Domain/infrastructure errors map
+to JSON errors with no stack traces, SQL or credentials.
+
+## Testing
+
+Start PostgreSQL first, then run the suite:
+
+```bash
+docker compose up -d
+uv run pytest -q
+```
+
+The suite uses a real PostgreSQL database named `memsync_test` (never SQLite).
+It is recreated and migrated once per pytest session; override the target with
+`MEMSYNC_TEST_DATABASE_URL` (the database name must end with `_test`).
+
+Acceptance tests for Phase 1 Tests 1–7 live in
+`backend/tests/test_acceptance.py`:
+
+```bash
+uv run pytest backend/tests/test_acceptance.py -q
+```
+
+- **Test 1 (database persistence)** runs `memsync init`, registers a project,
+  saves a memory, restarts the Docker Compose container `memsync-postgres`
+  (`docker restart`), waits for readiness, and retrieves the memory through the
+  MCP server. It is skipped only if the Docker CLI or that container is not
+  available.
+- **Test 2 (memory sharing)** saves a memory through the FastAPI app, runs
+  `memsync connect codex`, reads the generated `config.toml`, launches the MCP
+  server exactly as configured there, and retrieves the memory via
+  `get_project_context`. It verifies generated configuration and a real MCP
+  stdio call; driving an interactive Codex model session requires the user's
+  installed agent/credentials and is not automated in pytest.
+- **Test 3 (project isolation)** creates two projects with distinct memories
+  and events and verifies `get_project_context`, `search_memory`,
+  `get_recent_activity` and HTTP context/search never leak across projects.
+- **Test 4 (duplicate prevention)** submits the same `event_id` twice through
+  the API and MCP tool and verifies only one event row exists and the original
+  payload is preserved.
+- **Test 5 (MCP functionality)** starts the real stdio MCP server subprocess,
+  lists the five tools, calls all five and validates their structured results.
+- **Test 6 (CLI functionality)** exercises `init`, `db status`, `project
+  init/list`, `connect claude/codex`, `status` and `doctor` against the real
+  test database.
+- **Test 7 (failure handling)** checks understandable, credential-free,
+  traceback-free errors for an unavailable PostgreSQL server across CLI, API,
+  MCP and hook entry points, and for invalid Claude/Codex integration config.
+
+## Known Phase 1 limitations
+
+These are intentional scope boundaries or current agent limitations, documented
+honestly:
+
+- Memory creation is explicit (`save_memory` / API / services) and deterministic;
+  there is no LLM-powered extraction, classification, consolidation or conflict
+  detection. Search is deterministic literal term matching, not semantic/vector
+  search (the vector column is reserved for Phase 2).
+- Automatic hook capture is limited to what the agents actually expose. Neither
+  integration auto-captures `task_started`, `decision_recorded`,
+  `error_resolved` or `git_change`; record those explicitly with
+  `record_event` / `POST /events` when useful.
+- **Codex error capture is not implemented**: codex-cli 0.163.0 has no
+  `PostToolUseFailure` hook and its `PostToolUse` tool-response shape is
+  untyped, so `error_encountered` is only captured automatically for Claude
+  Bash failures. Codex also only observes file edits through the `apply_patch`
+  tool.
+- **Codex hooks require explicit trust** in `/hooks` after `memsync connect
+  codex`; MemSync verifies the written config and hook command with a
+  self-test but does not claim the hooks will run until the developer trusts
+  them.
+- Automated tests do not launch a live Claude Code or Codex model session. They
+  verify generated configuration formats, config preservation/rollback, MCP
+  handshakes and stdio tool calls, real hook payload translation/persistence,
+  and CLI diagnostics. The installed CLIs' config loaders were used to verify
+  the formats during implementation.
+- WSL and Windows paths are not translated automatically; run the agents in
+  the same environment where `memsync connect` was executed.
+- No frontend, dashboard, cloud service or telemetry is included in Phase 1.
+
+## Project layout
+
+```text
+MemSync/
+├── backend/
+│   ├── app/
+│   │   ├── main.py                  # optional FastAPI entrypoint
+│   │   ├── api/                     # FastAPI app, errors, routes
+│   │   ├── agents/                  # adapter interface, Claude/Codex adapters, hook bridge
+│   │   ├── core/                    # config, logging, redaction, exceptions
+│   │   ├── database/                # async engine, models, Alembic migrations
+│   │   ├── integrations/            # verified Claude/Codex MCP + hook config writers
+│   │   ├── mcp_server/              # standalone stdio MCP server (5 tools)
+│   │   ├── schemas/                 # Pydantic request/response models
+│   │   └── services/                # project/session/event/memory business logic
+│   ├── tests/                       # unit, integration and acceptance tests
+│   ├── alembic.ini
+│   └── pyproject.toml
+├── cli/
+│   ├── memsync_cli/                 # Typer CLI (main.py, database.py, state.py)
+│   └── pyproject.toml
+├── docker-compose.yml               # PostgreSQL 17 + pgvector, localhost only
+├── pyproject.toml                   # uv workspace + pytest config
+├── .env.example
+└── README.md
+```
