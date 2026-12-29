@@ -27,6 +27,11 @@ from app.integrations.claude_hooks import (
     inspect_claude_hooks,
 )
 from app.integrations.codex import connect_codex, inspect_codex
+from app.integrations.codex_hooks import (
+    CODEX_HOOK_EVENTS,
+    codex_hooks_path,
+    inspect_codex_hooks,
+)
 from app.integrations.hook_config import handler_is_memsync, resolve_hook_launch
 from app.integrations.mcp_config import McpLaunchSpec, resolve_mcp_launch
 from memsync_cli.main import app
@@ -420,6 +425,20 @@ def test_connect_codex_writes_config_and_preserves_existing_toml(
     state = inspect_codex()
     assert state.valid and state.configured and state.matches(spec)
 
+    hooks_result = result.output
+    assert "Codex hooks written and verified." in hooks_result
+    assert "Hook events: SessionStart, PostToolUse, Stop, SessionEnd" in hooks_result
+    assert "Trust required" in hooks_result and "/hooks" in hooks_result
+    hooks_path = codex_hooks_path()
+    assert hooks_path == codex_dir / "hooks.json"
+    assert stat.S_IMODE(hooks_path.stat().st_mode) == 0o600
+    hooks_state = inspect_codex_hooks()
+    assert hooks_state.valid and hooks_state.configured
+    assert hooks_state.matches(resolve_hook_launch("codex"))
+    assert hooks_state.hook_events == CODEX_HOOK_EVENTS
+    hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    assert sorted(hooks_data["hooks"]) == sorted(CODEX_HOOK_EVENTS)
+
     again = runner.invoke(app, ["connect", "codex"])
     assert again.exit_code == 0, again.output
     updated_text = config_file.read_text(encoding="utf-8")
@@ -527,6 +546,7 @@ def test_project_init_list_status_and_git_root(
     assert "Claude Code: not configured" in status.output
     assert "Claude Code hooks: not configured" in status.output
     assert "Codex: not configured" in status.output
+    assert "Codex hooks: not configured" in status.output
 
 
 def test_status_with_missing_local_config_warns_but_succeeds(
@@ -558,7 +578,8 @@ def test_doctor_warns_until_agents_are_connected_then_passes(
     assert "[WARN] Claude Code integration: not configured" in before.output
     assert "[WARN] Claude Code hooks: not configured" in before.output
     assert "[WARN] Codex integration: not configured" in before.output
-    assert "No failures; 3 warning(s)." in before.output
+    assert "[WARN] Codex hooks: not configured" in before.output
+    assert "No failures; 4 warning(s)." in before.output
 
     assert runner.invoke(app, ["connect", "claude"]).exit_code == 0
     assert runner.invoke(app, ["connect", "codex"]).exit_code == 0
@@ -568,8 +589,11 @@ def test_doctor_warns_until_agents_are_connected_then_passes(
     assert "[OK] Claude Code integration" in after.output
     assert "[OK] Claude Code hooks" in after.output
     assert "[OK] Codex integration" in after.output
+    assert "[OK] Codex hooks" in after.output
     assert "5 events" in after.output
+    assert "4 events" in after.output
     assert "command verified" in after.output
+    assert "review and trust hooks in Codex `/hooks`" in after.output
     assert "MCP handshake + 5 tools verified" in after.output
     assert "All checks passed." in after.output
 
@@ -584,6 +608,7 @@ def test_doctor_fails_on_invalid_integration_config(
     (cli_env["codex_dir"] / "config.toml").write_text(
         "model = [broken\n", encoding="utf-8"
     )
+    (cli_env["codex_dir"] / "hooks.json").write_text("{broken", encoding="utf-8")
 
     result = runner.invoke(app, ["doctor"])
     assert result.exit_code == 1, result.output
@@ -591,6 +616,8 @@ def test_doctor_fails_on_invalid_integration_config(
     assert "[FAIL] Claude Code hooks" in result.output
     assert "not valid JSON" in result.output
     assert "[FAIL] Codex integration" in result.output
+    assert "[FAIL] Codex hooks" in result.output
+    assert "Codex hooks file" in result.output and "not valid JSON" in result.output
     assert "not valid TOML" in result.output
     assert "check(s) failed" in result.output
 

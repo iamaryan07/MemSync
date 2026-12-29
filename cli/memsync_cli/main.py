@@ -26,6 +26,7 @@ from app.core.logging import get_logger, setup_logging
 from app.integrations.claude import connect_claude, inspect_claude
 from app.integrations.claude_hooks import connect_claude_hooks, inspect_claude_hooks
 from app.integrations.codex import connect_codex, inspect_codex
+from app.integrations.codex_hooks import connect_codex_hooks, inspect_codex_hooks
 from app.integrations.hook_config import HookConfigState, verify_hook_launch
 from app.integrations.mcp_config import (
     AgentConfigState,
@@ -302,9 +303,10 @@ def connect_claude_command() -> None:
 
 @connect_app.command("codex")
 def connect_codex_command() -> None:
-    """Configure and verify the MemSync MCP server for Codex (~/.codex/config.toml)."""
+    """Configure and verify the MemSync MCP server and hooks for Codex."""
     try:
         state = connect_codex()
+        hook_state = connect_codex_hooks()
     except (MemSyncError, OSError) as exc:
         _fail(str(exc))
 
@@ -314,7 +316,22 @@ def connect_codex_command() -> None:
         command = " ".join([state.spec.command, *state.spec.args])
         typer.echo(f"  Command: {command}")
     typer.echo("  Verified: MCP handshake succeeded and all 5 MemSync tools are exposed.")
+    typer.secho("Codex hooks written and verified.", fg=typer.colors.GREEN)
+    typer.echo(f"  Hooks file: {hook_state.config_path}")
+    typer.echo(
+        "  Hook events: " + ", ".join(hook_state.hook_events) + " (command verified)"
+    )
+    typer.echo(
+        "  Trust required: open `/hooks` in Codex, review and trust the MemSync "
+        "hooks before they can run."
+    )
     typer.echo("  Restart Codex, then check with `codex mcp list` or `/mcp`.")
+    if _is_wsl():
+        typer.secho(
+            "Note: MemSync is running in WSL. Start Codex inside this WSL "
+            "environment so it can launch the configured MCP server and hooks.",
+            fg=typer.colors.YELLOW,
+        )
     _warn_if_database_not_ready()
 
 
@@ -434,6 +451,7 @@ def status() -> None:
     typer.echo(f"Claude Code: {_integration_summary(inspect_claude())}")
     typer.echo(f"Claude Code hooks: {_hook_summary(inspect_claude_hooks())}")
     typer.echo(f"Codex: {_integration_summary(inspect_codex())}")
+    typer.echo(f"Codex hooks: {_hook_summary(inspect_codex_hooks())}")
 
     if problem is not None or not db_status.ready:
         raise typer.Exit(1)
@@ -555,36 +573,50 @@ def doctor() -> None:
                     f"{state.config_path} (MCP handshake + 5 tools verified)",
                 )
 
-    # Claude Code hooks ---------------------------------------------------
-    hooks_state = inspect_claude_hooks()
-    if not hooks_state.valid:
-        report(
-            "FAIL",
+    # Agent hooks ---------------------------------------------------------
+    for label, hooks_state, connect_command, suffix in (
+        (
             "Claude Code hooks",
-            hooks_state.problem
-            or f"invalid hook configuration in {hooks_state.config_path}",
-        )
-    elif not hooks_state.configured:
-        report(
-            "WARN",
-            "Claude Code hooks",
-            f"not configured ({hooks_state.config_path}); "
-            "run `memsync connect claude`",
-        )
-    else:
-        assert hooks_state.launch is not None
-        try:
-            verify_hook_launch(hooks_state.launch)
-        except MemSyncError as exc:
-            report("FAIL", "Claude Code hooks", f"{hooks_state.config_path}: {exc}")
-        else:
-            events = ", ".join(hooks_state.hook_events)
+            inspect_claude_hooks(),
+            "memsync connect claude",
+            "",
+        ),
+        (
+            "Codex hooks",
+            inspect_codex_hooks(),
+            "memsync connect codex",
+            "; review and trust hooks in Codex `/hooks`",
+        ),
+    ):
+        if not hooks_state.valid:
             report(
-                "OK",
-                "Claude Code hooks",
-                f"{hooks_state.config_path} "
-                f"({len(hooks_state.hook_events)} events: {events}; command verified)",
+                "FAIL",
+                label,
+                hooks_state.problem
+                or f"invalid hook configuration in {hooks_state.config_path}",
             )
+        elif not hooks_state.configured:
+            report(
+                "WARN",
+                label,
+                f"not configured ({hooks_state.config_path}); "
+                f"run `{connect_command}`",
+            )
+        else:
+            assert hooks_state.launch is not None
+            try:
+                verify_hook_launch(hooks_state.launch)
+            except MemSyncError as exc:
+                report("FAIL", label, f"{hooks_state.config_path}: {exc}")
+            else:
+                events = ", ".join(hooks_state.hook_events)
+                report(
+                    "OK",
+                    label,
+                    f"{hooks_state.config_path} "
+                    f"({len(hooks_state.hook_events)} events: {events}; "
+                    f"command verified{suffix})",
+                )
 
     if failures:
         typer.echo(

@@ -1,9 +1,10 @@
 """Console entry point for agent hook commands (``memsync-hook``).
 
-Claude Code invokes ``memsync-hook claude`` for its configured hook events,
-passing the hook JSON payload on stdin. Only a single JSON output object is
-printed to stdout for events that inject context; diagnostics go to stderr.
-Failures exit non-zero (never 2, which would block the agent action).
+Claude Code invokes ``memsync-hook claude`` and Codex invokes
+``memsync-hook codex`` for their configured hook events, passing the hook JSON
+payload on stdin. Only a single JSON output object is printed to stdout for
+events that inject context; diagnostics go to stderr. Failures exit non-zero
+(never 2, which would block the agent action).
 """
 
 from __future__ import annotations
@@ -17,12 +18,13 @@ from pathlib import Path
 from typing import TextIO
 
 from app.agents.claude import ClaudeAdapter
+from app.agents.codex import CodexAdapter
 from app.agents.hooks import format_hook_error, run_hook
 from app.core.config import get_settings
 from app.core.exceptions import InvalidDataError
 from app.core.logging import setup_logging
 
-_AGENTS = {"claude": ClaudeAdapter}
+_AGENTS = {"claude": ClaudeAdapter, "codex": CodexAdapter}
 
 
 def _build_parser() -> argparse.ArgumentParser:

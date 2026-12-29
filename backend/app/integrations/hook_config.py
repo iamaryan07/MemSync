@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,23 +49,23 @@ class HookConfigState:
         )
 
 
-def resolve_hook_launch() -> HookLaunchSpec:
+def resolve_hook_launch(agent: str = "claude") -> HookLaunchSpec:
     """Resolve an absolute hook command for the current MemSync installation.
 
     Mirrors :func:`app.integrations.mcp_config.resolve_mcp_launch`: prefer the
     installed ``memsync-hook`` console script next to the running Python
     interpreter, falling back to ``python -m app.agents.claude_hook``. If
     ``MEMSYNC_ENV_FILE`` is set, its absolute path is passed explicitly because
-    Claude Code hook handlers do not support an ``env`` map.
+    agent hook handlers do not support an ``env`` map.
     """
     executable_name = "memsync-hook.exe" if os.name == "nt" else "memsync-hook"
-    agent_args: list[str] = ["claude"]
+    agent_args: list[str] = [agent]
     explicit_env_file = os.environ.get("MEMSYNC_ENV_FILE")
     if explicit_env_file:
         agent_args = [
             "--env-file",
             str(Path(explicit_env_file).expanduser().resolve()),
-            "claude",
+            agent,
         ]
 
     candidate = Path(sys.executable).parent / executable_name
@@ -82,7 +83,11 @@ def resolve_hook_launch() -> HookLaunchSpec:
 
 
 def handler_is_memsync(handler: Any) -> bool:
-    """Identify MemSync hook handlers (including entries from older installs)."""
+    """Identify MemSync hook handlers (including entries from older installs).
+
+    Handles both exec-form handlers (``command`` plus ``args``) and shell
+    command strings (where arguments are embedded in ``command``).
+    """
     if not isinstance(handler, dict):
         return False
     args = handler.get("args")
@@ -91,8 +96,13 @@ def handler_is_memsync(handler: Any) -> bool:
     command = handler.get("command")
     if not isinstance(command, str) or not command.strip():
         return False
-    tokens = command.strip().split()
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.strip().split()
     for token in tokens:
+        if token == HOOK_MODULE:
+            return True
         name = Path(token).name.lower()
         if name in {HOOK_SCRIPT_NAME, f"{HOOK_SCRIPT_NAME}.exe"}:
             return True
