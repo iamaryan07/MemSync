@@ -11,6 +11,7 @@ Commands:
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import NoReturn, Optional
@@ -23,7 +24,9 @@ from app.core.config import REPO_ROOT, get_env_file_path, get_settings
 from app.core.exceptions import MemSyncError
 from app.core.logging import get_logger, setup_logging
 from app.integrations.claude import connect_claude, inspect_claude
+from app.integrations.claude_hooks import connect_claude_hooks, inspect_claude_hooks
 from app.integrations.codex import connect_codex, inspect_codex
+from app.integrations.hook_config import HookConfigState, verify_hook_launch
 from app.integrations.mcp_config import (
     AgentConfigState,
     resolve_mcp_launch,
@@ -159,6 +162,26 @@ def _integration_summary(state: AgentConfigState) -> str:
     return f"not configured (run `memsync connect {state.agent}`)"
 
 
+def _hook_summary(state: HookConfigState) -> str:
+    if not state.valid:
+        return f"invalid configuration in {state.config_path} (run `memsync doctor`)"
+    if state.configured:
+        return (
+            f"configured in {state.config_path} "
+            f"({len(state.hook_events)} hook events; run `memsync doctor` to verify)"
+        )
+    return f"not configured (run `memsync connect {state.agent}`)"
+
+
+def _is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+    except OSError:
+        return False
+
+
 @app.command()
 def version() -> None:
     """Print the installed MemSync CLI version."""
@@ -249,9 +272,10 @@ def db_status() -> None:
 
 @connect_app.command("claude")
 def connect_claude_command() -> None:
-    """Configure and verify the MemSync MCP server for Claude Code (user scope)."""
+    """Configure and verify the MemSync MCP server and hooks for Claude Code."""
     try:
         state = connect_claude()
+        hook_state = connect_claude_hooks()
     except (MemSyncError, OSError) as exc:
         _fail(str(exc))
 
@@ -261,7 +285,18 @@ def connect_claude_command() -> None:
         command = " ".join([state.spec.command, *state.spec.args])
         typer.echo(f"  Command: {command}")
     typer.echo("  Verified: MCP handshake succeeded and all 5 MemSync tools are exposed.")
+    typer.secho("Claude Code hooks written and verified.", fg=typer.colors.GREEN)
+    typer.echo(f"  Hooks file: {hook_state.config_path}")
+    typer.echo(
+        "  Hook events: " + ", ".join(hook_state.hook_events) + " (command verified)"
+    )
     typer.echo("  Restart Claude Code, then check with `claude mcp get memsync` or `/mcp`.")
+    if _is_wsl():
+        typer.secho(
+            "Note: MemSync is running in WSL. Start Claude Code inside this WSL "
+            "environment so it can launch the configured MCP server and hooks.",
+            fg=typer.colors.YELLOW,
+        )
     _warn_if_database_not_ready()
 
 
@@ -397,6 +432,7 @@ def status() -> None:
                 )
 
     typer.echo(f"Claude Code: {_integration_summary(inspect_claude())}")
+    typer.echo(f"Claude Code hooks: {_hook_summary(inspect_claude_hooks())}")
     typer.echo(f"Codex: {_integration_summary(inspect_codex())}")
 
     if problem is not None or not db_status.ready:
@@ -518,6 +554,37 @@ def doctor() -> None:
                     label,
                     f"{state.config_path} (MCP handshake + 5 tools verified)",
                 )
+
+    # Claude Code hooks ---------------------------------------------------
+    hooks_state = inspect_claude_hooks()
+    if not hooks_state.valid:
+        report(
+            "FAIL",
+            "Claude Code hooks",
+            hooks_state.problem
+            or f"invalid hook configuration in {hooks_state.config_path}",
+        )
+    elif not hooks_state.configured:
+        report(
+            "WARN",
+            "Claude Code hooks",
+            f"not configured ({hooks_state.config_path}); "
+            "run `memsync connect claude`",
+        )
+    else:
+        assert hooks_state.launch is not None
+        try:
+            verify_hook_launch(hooks_state.launch)
+        except MemSyncError as exc:
+            report("FAIL", "Claude Code hooks", f"{hooks_state.config_path}: {exc}")
+        else:
+            events = ", ".join(hooks_state.hook_events)
+            report(
+                "OK",
+                "Claude Code hooks",
+                f"{hooks_state.config_path} "
+                f"({len(hooks_state.hook_events)} events: {events}; command verified)",
+            )
 
     if failures:
         typer.echo(

@@ -22,7 +22,12 @@ from app.core.exceptions import IntegrationError
 from app.database.connection import create_database_engine
 from app.database.models import Project
 from app.integrations.claude import connect_claude, inspect_claude
+from app.integrations.claude_hooks import (
+    CLAUDE_HOOK_EVENTS,
+    inspect_claude_hooks,
+)
 from app.integrations.codex import connect_codex, inspect_codex
+from app.integrations.hook_config import handler_is_memsync, resolve_hook_launch
 from app.integrations.mcp_config import McpLaunchSpec, resolve_mcp_launch
 from memsync_cli.main import app
 
@@ -271,11 +276,35 @@ def test_connect_claude_writes_user_scope_config_and_preserves_other_fields(
     }
     config_file.write_text(json.dumps(original_data), encoding="utf-8")
 
+    settings_file = claude_dir / "settings.json"
+    settings_file.write_text(
+        json.dumps({"model": "claude-sonnet-5"}) + "\n", encoding="utf-8"
+    )
+
     result = runner.invoke(app, ["connect", "claude"])
     assert result.exit_code == 0, result.output
     assert "Claude Code MCP configuration written and verified." in result.output
     assert "5 MemSync tools" in result.output
     assert str(config_file) in result.output
+    assert "Claude Code hooks written and verified." in result.output
+    assert str(settings_file) in result.output
+    assert ", ".join(CLAUDE_HOOK_EVENTS) in result.output
+
+    hook_state = inspect_claude_hooks()
+    assert hook_state.valid and hook_state.configured
+    assert hook_state.hook_events == CLAUDE_HOOK_EVENTS
+    assert hook_state.matches(resolve_hook_launch())
+    settings = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert settings["model"] == "claude-sonnet-5"
+    configured_events = {
+        event_name
+        for event_name, groups in settings["hooks"].items()
+        for group in groups
+        for handler in group["hooks"]
+        if handler_is_memsync(handler)
+    }
+    assert configured_events == set(CLAUDE_HOOK_EVENTS)
+    assert stat.S_IMODE(settings_file.stat().st_mode) == 0o600
 
     updated = json.loads(config_file.read_text(encoding="utf-8"))
     assert updated["userID"] == "keep-me"
@@ -300,6 +329,9 @@ def test_connect_claude_writes_user_scope_config_and_preserves_other_fields(
     again = runner.invoke(app, ["connect", "claude"])
     assert again.exit_code == 0, again.output
     assert json.loads(config_file.read_text(encoding="utf-8"))["mcpServers"]["memsync"] == entry
+    assert settings_file.read_text(encoding="utf-8") == json.dumps(
+        settings, indent=2, ensure_ascii=False
+    ) + "\n"
 
 
 def test_connect_claude_preserves_existing_file_on_verification_failure(
@@ -493,6 +525,7 @@ def test_project_init_list_status_and_git_root(
     assert "Schema: current (0001_initial_schema)" in status.output
     assert f"Current project: my-app ({project_id})" in status.output
     assert "Claude Code: not configured" in status.output
+    assert "Claude Code hooks: not configured" in status.output
     assert "Codex: not configured" in status.output
 
 
@@ -523,8 +556,9 @@ def test_doctor_warns_until_agents_are_connected_then_passes(
     assert "[OK] Database schema" in before.output
     assert "[OK] MCP server" in before.output
     assert "[WARN] Claude Code integration: not configured" in before.output
+    assert "[WARN] Claude Code hooks: not configured" in before.output
     assert "[WARN] Codex integration: not configured" in before.output
-    assert "No failures; 2 warning(s)." in before.output
+    assert "No failures; 3 warning(s)." in before.output
 
     assert runner.invoke(app, ["connect", "claude"]).exit_code == 0
     assert runner.invoke(app, ["connect", "codex"]).exit_code == 0
@@ -532,7 +566,10 @@ def test_doctor_warns_until_agents_are_connected_then_passes(
     after = runner.invoke(app, ["doctor"])
     assert after.exit_code == 0, after.output
     assert "[OK] Claude Code integration" in after.output
+    assert "[OK] Claude Code hooks" in after.output
     assert "[OK] Codex integration" in after.output
+    assert "5 events" in after.output
+    assert "command verified" in after.output
     assert "MCP handshake + 5 tools verified" in after.output
     assert "All checks passed." in after.output
 
@@ -542,6 +579,7 @@ def test_doctor_fails_on_invalid_integration_config(
 ) -> None:
     cli_env["claude_dir"].mkdir(parents=True)
     (cli_env["claude_dir"] / ".claude.json").write_text("{broken", encoding="utf-8")
+    (cli_env["claude_dir"] / "settings.json").write_text("{broken", encoding="utf-8")
     cli_env["codex_dir"].mkdir(parents=True)
     (cli_env["codex_dir"] / "config.toml").write_text(
         "model = [broken\n", encoding="utf-8"
@@ -550,6 +588,7 @@ def test_doctor_fails_on_invalid_integration_config(
     result = runner.invoke(app, ["doctor"])
     assert result.exit_code == 1, result.output
     assert "[FAIL] Claude Code integration" in result.output
+    assert "[FAIL] Claude Code hooks" in result.output
     assert "not valid JSON" in result.output
     assert "[FAIL] Codex integration" in result.output
     assert "not valid TOML" in result.output

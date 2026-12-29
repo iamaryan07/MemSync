@@ -21,6 +21,7 @@ dependencies = [
 
 [project.scripts]
 memsync-mcp = "app.mcp_server.server:main"
+memsync-hook = "app.agents.claude_hook:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
