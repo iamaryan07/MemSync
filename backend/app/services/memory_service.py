@@ -8,10 +8,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
-from app.core.exceptions import InvalidDataError, NotFoundError
+from app.core.exceptions import ConflictError, InvalidDataError, NotFoundError
 from app.core.logging import get_logger
 from app.core.redaction import redact_text
-from app.database.models import Agent, Event, Memory, MemoryVersion, Session as DBSession
+from app.database.models import Agent, Event, Memory, Session as DBSession
 from app.schemas.context import ProjectContext, ProjectCounts
 from app.schemas.event import EventRead
 from app.schemas.memory import (
@@ -24,7 +24,7 @@ from app.schemas.memory import (
     category_for_memory_type,
 )
 from app.schemas.project import ProjectRead
-from app.services import event_service
+from app.services import event_service, lifecycle_service
 from app.services.agent_service import get_agent_by_name
 from app.services.event_service import get_event
 from app.services.project_service import get_project
@@ -115,25 +115,10 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
         source_session_id=source_session_id,
         version=1,
     )
-    memory.versions.append(
-        MemoryVersion(
-            version=1,
-            title=title,
-            content=content,
-            memory_type=memory_type,
-            category=category,
-            status=MemoryStatus.ACTIVE.value,
-            confidence=1.0,
-            importance=0.5,
-            extraction_method=ExtractionMethod.EXPLICIT.value,
-            user_confirmed=True,
-            source_agent_id=source_agent_id,
-            source_event_id=source_event_id,
-            source_session_id=source_session_id,
-        )
-    )
-    session.add(memory)
     try:
+        await lifecycle_service.initialize_memory(
+            session, memory, actor=ExtractionMethod.EXPLICIT.value
+        )
         await session.commit()
     except Exception:
         await session.rollback()
@@ -157,85 +142,85 @@ async def get_memory(session: AsyncSession, memory_id: uuid.UUID) -> Memory:
 
 
 async def update_memory(
-    session: AsyncSession, memory_id: uuid.UUID, data: MemoryUpdate
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    data: MemoryUpdate,
+    *,
+    expected_version: int | None = None,
 ) -> Memory:
     """Update memory fields and append a new version snapshot.
 
     The memory row is locked (SELECT ... FOR UPDATE) so concurrent updates
     create sequential version numbers without unique constraint collisions.
+    When ``expected_version`` (or ``data.expected_version``) is supplied, a
+    stale version raises ``ConflictError`` without modifying the memory.
     """
-    locked_id = await session.scalar(
-        select(Memory.id).where(Memory.id == memory_id).with_for_update()
-    )
-    if locked_id is None:
-        raise NotFoundError(f"Memory {memory_id} not found.")
-
-    memory = await get_memory(session, memory_id)
-
-    new_title = redact_text(data.title) if data.title is not None else memory.title
-    new_content = (
-        redact_text(data.content) if data.content is not None else memory.content
-    )
-    new_type = (
-        data.memory_type.value if data.memory_type is not None else memory.memory_type
-    )
-    new_category = (
-        category_for_memory_type(new_type).value
-        if data.memory_type is not None
-        else memory.category
-    )
-
-    if (new_title, new_content, new_type, new_category) == (
-        memory.title,
-        memory.content,
-        memory.memory_type,
-        memory.category,
+    if (
+        expected_version is not None
+        and data.expected_version is not None
+        and expected_version != data.expected_version
     ):
-        # No effective change: release the row lock and return current state.
-        await session.commit()
-        return await get_memory(session, memory_id)
-
-    next_version = memory.version + 1
-    source_agent_id = memory.source_agent_id
-    source_event_id = memory.source_event_id
-    source_session_id = memory.source_session_id
-    status = memory.status
-    confidence = memory.confidence
-    importance = memory.importance
-    extraction_method = memory.extraction_method
-    user_confirmed = memory.user_confirmed
-
-    memory.title = new_title
-    memory.content = new_content
-    memory.memory_type = new_type
-    memory.category = new_category
-    memory.version = next_version
-    session.add(
-        MemoryVersion(
-            memory_id=memory_id,
-            version=next_version,
-            title=new_title,
-            content=new_content,
-            memory_type=new_type,
-            category=new_category,
-            status=status,
-            confidence=confidence,
-            importance=importance,
-            extraction_method=extraction_method,
-            user_confirmed=user_confirmed,
-            source_agent_id=source_agent_id,
-            source_event_id=source_event_id,
-            source_session_id=source_session_id,
+        raise InvalidDataError(
+            "Conflicting expected_version values were provided."
         )
+    effective_expected = lifecycle_service.normalize_expected_version(
+        expected_version
+        if expected_version is not None
+        else data.expected_version
     )
+
+    next_version: int | None = None
     try:
+        memory = await lifecycle_service.lock_memory(session, memory_id)
+        if (
+            effective_expected is not None
+            and int(memory.version) != effective_expected
+        ):
+            raise ConflictError(
+                f"Memory {memory_id} version conflict: expected version "
+                f"{effective_expected}, current version {memory.version}."
+            )
+
+        new_title = (
+            redact_text(data.title) if data.title is not None else memory.title
+        )
+        new_content = (
+            redact_text(data.content) if data.content is not None else memory.content
+        )
+        new_type = (
+            data.memory_type.value
+            if data.memory_type is not None
+            else memory.memory_type
+        )
+        new_category = (
+            category_for_memory_type(new_type).value
+            if data.memory_type is not None
+            else memory.category
+        )
+
+        if (new_title, new_content, new_type, new_category) != (
+            memory.title,
+            memory.content,
+            memory.memory_type,
+            memory.category,
+        ):
+            memory.title = new_title
+            memory.content = new_content
+            memory.memory_type = new_type
+            memory.category = new_category
+            snapshot = await lifecycle_service.record_memory_update(
+                session, memory
+            )
+            next_version = int(snapshot.version)
+
         await session.commit()
     except Exception:
         await session.rollback()
         raise
 
     stored = await get_memory(session, memory_id)
-    logger.info("Updated memory %s to version %s", memory_id, next_version)
+    if next_version is not None:
+        logger.info("Updated memory %s to version %s", memory_id, next_version)
     return stored
 
 
@@ -244,8 +229,10 @@ async def delete_memory(session: AsyncSession, memory_id: uuid.UUID) -> None:
     memory = await session.get(Memory, memory_id)
     if memory is None:
         raise NotFoundError(f"Memory {memory_id} not found.")
-    await session.delete(memory)
+    project_id = memory.project_id
     try:
+        await session.delete(memory)
+        await lifecycle_service.increment_project_revision(session, project_id)
         await session.commit()
     except Exception:
         await session.rollback()

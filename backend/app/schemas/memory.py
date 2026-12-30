@@ -84,13 +84,19 @@ class MemoryCreate(BaseModel):
 
 
 class MemoryUpdate(BaseModel):
-    """Payload for updating a memory. Provenance fields are immutable."""
+    """Payload for updating a memory.
+
+    Provenance fields are immutable. ``expected_version`` enables optimistic
+    locking: when supplied, the update is rejected with a conflict if the
+    memory's current version differs.
+    """
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
     title: str | None = Field(default=None, min_length=1, max_length=500)
     content: str | None = Field(default=None, min_length=1)
     memory_type: MemoryType | None = None
+    expected_version: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> MemoryUpdate:
@@ -99,6 +105,59 @@ class MemoryUpdate(BaseModel):
                 "At least one of title, content or memory_type must be provided."
             )
         return self
+
+
+class MemoryTransitionCreate(BaseModel):
+    """Payload for requesting a validated memory lifecycle transition."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    to_status: MemoryStatus
+    expected_version: int | None = Field(default=None, ge=1)
+    actor: str | None = Field(default=None, max_length=100)
+    reason: str | None = None
+    metadata: dict[str, Any] | None = None
+    replacement_memory_id: uuid.UUID | None = None
+
+
+class MemoryTransitionRead(ORMBaseModel):
+    """Serialized lifecycle transition audit record."""
+
+    id: uuid.UUID
+    memory_id: uuid.UUID | None
+    project_id: uuid.UUID
+    action: str
+    from_status: MemoryStatus | None
+    to_status: MemoryStatus | None
+    actor: str | None
+    reason: str | None
+    memory_version: int | None
+    memory_title: str | None = None
+    metadata: dict[str, Any] = Field(
+        default_factory=dict, validation_alias="transition_metadata"
+    )
+    created_at: datetime
+
+
+class MemoryVersionRead(ORMBaseModel):
+    """Serialized immutable memory version snapshot with provenance."""
+
+    id: uuid.UUID
+    memory_id: uuid.UUID
+    version: int
+    title: str
+    content: str
+    memory_type: MemoryType
+    category: MemoryCategory
+    status: MemoryStatus
+    confidence: float
+    importance: float
+    extraction_method: ExtractionMethod
+    user_confirmed: bool
+    source_agent_id: uuid.UUID | None
+    source_event_id: uuid.UUID | None
+    source_session_id: uuid.UUID | None
+    created_at: datetime
 
 
 class MemoryRead(ORMBaseModel):
@@ -162,3 +221,10 @@ class MemoryRead(ORMBaseModel):
             "created_at": data.created_at,
             "updated_at": data.updated_at,
         }
+
+
+class MemoryTransitionResult(ORMBaseModel):
+    """Response for a successfully applied lifecycle transition."""
+
+    memory: MemoryRead
+    transition: MemoryTransitionRead

@@ -8,10 +8,19 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.connection import get_db_session
-from app.database.models import Memory
+from app.database.models import Memory, MemoryLifecycleTransition, MemoryVersion
 from app.schemas.context import ProjectContext
-from app.schemas.memory import MemoryCreate, MemoryRead, MemoryType, MemoryUpdate
-from app.services import memory_service
+from app.schemas.memory import (
+    MemoryCreate,
+    MemoryRead,
+    MemoryTransitionCreate,
+    MemoryTransitionRead,
+    MemoryTransitionResult,
+    MemoryType,
+    MemoryUpdate,
+    MemoryVersionRead,
+)
+from app.services import lifecycle_service, memory_service
 
 router = APIRouter(tags=["memories"])
 
@@ -39,6 +48,54 @@ async def update_memory(
     db: AsyncSession = Depends(get_db_session),
 ) -> Memory:
     return await memory_service.update_memory(db, memory_id, payload)
+
+
+@router.get(
+    "/memories/{memory_id}/transitions",
+    response_model=list[MemoryTransitionRead],
+)
+async def list_memory_transitions(
+    memory_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db_session),
+) -> list[MemoryLifecycleTransition]:
+    return await lifecycle_service.list_transitions(db, memory_id)
+
+
+@router.post(
+    "/memories/{memory_id}/transitions",
+    response_model=MemoryTransitionResult,
+    status_code=status.HTTP_201_CREATED,
+)
+async def transition_memory(
+    memory_id: uuid.UUID,
+    payload: MemoryTransitionCreate,
+    db: AsyncSession = Depends(get_db_session),
+) -> MemoryTransitionResult:
+    memory, transition = await lifecycle_service.transition_memory_record(
+        db,
+        memory_id,
+        payload.to_status,
+        actor=payload.actor or "api",
+        reason=payload.reason,
+        expected_version=payload.expected_version,
+        metadata=payload.metadata,
+        replacement_memory_id=payload.replacement_memory_id,
+    )
+    return MemoryTransitionResult(
+        memory=MemoryRead.model_validate(memory),
+        transition=MemoryTransitionRead.model_validate(transition),
+    )
+
+
+@router.get(
+    "/memories/{memory_id}/versions",
+    response_model=list[MemoryVersionRead],
+)
+async def list_memory_versions(
+    memory_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db_session),
+) -> list[MemoryVersion]:
+    return await lifecycle_service.list_versions(db, memory_id)
 
 
 @router.delete("/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
