@@ -17,7 +17,8 @@ telemetry or frontend are required.
 
 - **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
   with a persistent Docker volume. Schema managed by Alembic (Phase 1 baseline
-  plus the Phase 2 schema-foundation migration `0002_phase2_memory_schema`).
+  plus Phase 2 migrations `0002_phase2_memory_schema` and
+  `0003_phase2_processing_jobs`).
 - **Universal event system** with validation, normalization, project/session
   association, race-safe duplicate prevention (`event_id` unique) and secret
   redaction before persistence.
@@ -73,9 +74,22 @@ with preserved title/version after the memory row is permanently removed.
 `DELETE /memories/{id}` remains an empty `204` response. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
 
-The extraction and activation policy, durable processing, retrieval, context
-assembly, conflict resolution, consolidation, expanded MCP/CLI interfaces,
-instruction and hook enhancements remain upcoming Phase 2 milestones.
+Milestone 5 adds the PostgreSQL-backed durable processing job/outbox
+foundation in migration `0003_phase2_processing_jobs` and
+`backend/app/services/processing_job_service.py`. `processing_jobs` tracks
+`pending`/`processing`/`completed`/`failed` state, attempts, retry count,
+redacted bounded errors, next retry time, processing timestamps, worker
+ownership, lease expiry and a fencing lease token. Enqueueing supports
+project-scoped deduplication and can participate atomically in caller
+transactions (`commit=False`), while claiming uses `FOR UPDATE SKIP LOCKED`,
+bounded retries with exponential backoff, token-checked completion/failure and
+stale-lease recovery. No external queue is required. See
+`docs/phase2/milestone-5-durable-processing.md`.
+
+The extraction and activation policy, automatic extraction triggers, LLM and
+embedding providers, hybrid retrieval, context assembly, conflict resolution,
+consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
+remain upcoming Phase 2 milestones.
 
 ## Stack
 
@@ -314,6 +328,21 @@ transactional `projects.memory_revision` increments for every memory-affecting
 write. Milestone 4 reuses the same deletion/retention columns and audit table
 for policy expiration, soft deletion, retained administration and explicit
 permanent purge.
+
+`0003_phase2_processing_jobs` adds `processing_jobs`, the durable
+PostgreSQL-backed job/outbox table used by Milestone 5 and later extraction
+workflows:
+
+- State (`pending`, `processing`, `completed`, `failed`), attempts, retry
+  count, per-job `max_attempts`, redacted/bounded `last_error`, `next_retry_at`,
+  processing start/finish timestamps, worker id, lease token and lease expiry.
+- Optional `project_id` FK with `ON DELETE CASCADE`, JSONB payload,
+  `job_type` and optional `deduplication_key`.
+- Check constraints for valid states, counters, attempt bounds and error
+  length, plus claim/lease/project/type indexes.
+- Partial unique deduplication indexes scoped per project (and a separate
+  global index for jobs without a project), so keys are idempotent without
+  leaking across projects and jobs without keys can repeat.
 
 ### Universal events and privacy
 
@@ -658,6 +687,10 @@ the rest of the HTTP API, admin endpoints have no authentication layer and must
 stay on the local loopback interface unless protected externally. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
 
+Milestone 5 adds no new HTTP, MCP or CLI endpoints; durable processing jobs are
+managed through the service layer and inspected in PostgreSQL/tests until later
+extraction and worker-interface milestones.
+
 `POST /events` returns `201` with `{"event": ..., "created": true}` on first
 insert and `200` with `created: false` for an idempotent duplicate; reuse of an
 `event_id` from another project returns `409`. Domain/infrastructure errors map
@@ -679,8 +712,11 @@ It is recreated and migrated once per pytest session; override the target with
 `backend/tests/test_migration_phase2.py` additionally creates a dedicated
 temporary `memsync_migration_test` database, upgrades a populated
 `0001_initial_schema` database to head, verifies preserved rows/relationships,
-backfilled classification/provenance and full-text search, then downgrades and
-re-upgrades. See `docs/phase2/milestone-2-schema-foundation.md`.
+backfilled classification/provenance, full-text search and the
+`processing_jobs` schema, then downgrades and re-upgrades. It also verifies the
+`0002`↔`0003` migration round-trip. See
+`docs/phase2/milestone-2-schema-foundation.md` and
+`docs/phase2/milestone-5-durable-processing.md`.
 
 `backend/tests/test_lifecycle_service.py` and
 `backend/tests/test_lifecycle_api.py` cover lifecycle transitions, version and
@@ -695,6 +731,14 @@ retention eligibility, administrative purge guardrails, rollback consistency,
 `DELETE → 204` compatibility and distinct expire/supersede/delete/purge audit
 records against real PostgreSQL. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
+
+`backend/tests/test_processing_job_service.py` covers durable job policy and
+backoff, enqueue/claim/renew/complete lifecycle, project-scoped and global
+deduplication, transactional enqueue rollback, failure isolation from the
+original event transaction, concurrent worker exclusion, retry/failure policy,
+error redaction, stale-lease recovery, token fencing, restart persistence and
+idempotent retries against real PostgreSQL. See
+`docs/phase2/milestone-5-durable-processing.md`.
 
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
@@ -737,12 +781,14 @@ honestly:
 - Memory creation is explicit (`save_memory` / API / services) and deterministic,
   and lifecycle transitions, policy expiration, soft deletion, retention
   inspection and administrative purge are available through the lifecycle
-  service and HTTP API. Automatic extraction and activation policy, durable
-  processing, LLM/embedding providers, hybrid retrieval, conflict resolution,
-  consolidation, layered context assembly and expanded MCP/CLI administration
-  are delivered by later Phase 2 milestones. Search remains deterministic
-  literal term matching for now, and embeddings are stored only if explicitly
-  supplied and are not generated.
+  service and HTTP API. Durable PostgreSQL-backed job/outbox state and worker
+  primitives are available through `processing_job_service`, but no background
+  worker or scheduler triggers extraction automatically yet. Automatic
+  extraction and activation policy, LLM/embedding providers, hybrid retrieval,
+  conflict resolution, consolidation, layered context assembly and expanded
+  MCP/CLI administration are delivered by later Phase 2 milestones. Search
+  remains deterministic literal term matching for now, and embeddings are
+  stored only if explicitly supplied and are not generated.
 - Expiration and retention sweeps are not run by a background scheduler yet;
   invoke the lifecycle service or admin endpoints when running maintenance.
   Semantic expiration is disabled by default. Purge is explicit and irreversible

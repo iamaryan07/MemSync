@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,7 @@ from app.database.models import (
     MemoryRelation,
     MemoryVersion,
     OPENCODE_AGENT_ID,
+    ProcessingJob,
     Project,
     Session,
 )
@@ -31,6 +32,7 @@ EXPECTED_TABLES = {
     "memory_lifecycle_transitions",
     "memory_versions",
     "memory_relations",
+    "processing_jobs",
 }
 
 
@@ -549,3 +551,110 @@ async def test_phase2_evidence_and_lifecycle_models(
     assert remaining is not None
     assert remaining.memory_id is None
     assert remaining.memory_title == "FastAPI"
+
+
+async def test_processing_job_model_defaults_constraints_and_dedup(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "ProcessingJobs")
+    project_id = project.id
+    job = ProcessingJob(
+        project_id=project_id,
+        job_type="extract_events",
+        payload={"event_id": "evt_1"},
+        deduplication_key="event:evt_1",
+    )
+    db_session.add(job)
+    # Multiple jobs without a deduplication key are allowed.
+    db_session.add_all(
+        [
+            ProcessingJob(
+                project_id=project_id,
+                job_type="extract_events",
+                payload={"sequence": 1},
+            ),
+            ProcessingJob(
+                project_id=project_id,
+                job_type="extract_events",
+                payload={"sequence": 2},
+            ),
+        ]
+    )
+    await db_session.commit()
+    await db_session.refresh(job)
+    assert job.status == "pending"
+    assert job.attempts == 0
+    assert job.retry_count == 0
+    assert job.max_attempts == 3
+    assert job.last_error is None
+    assert job.next_retry_at is None
+    assert job.processing_started_at is None
+    assert job.processing_finished_at is None
+    assert job.worker_id is None
+    assert job.lease_token is None
+    assert job.lease_expires_at is None
+    assert job.payload == {"event_id": "evt_1"}
+
+    # Deduplication keys are unique within a project.
+    db_session.add(
+        ProcessingJob(
+            project_id=project_id,
+            job_type="extract_events",
+            deduplication_key="event:evt_1",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    # The same key may be used independently by another project.
+    other_project = await _create_project(db_session, "ProcessingJobsOther")
+    db_session.add(
+        ProcessingJob(
+            project_id=other_project.id,
+            job_type="extract_events",
+            deduplication_key="event:evt_1",
+        )
+    )
+    await db_session.commit()
+
+    invalid_jobs = [
+        ProcessingJob(project_id=project_id, job_type="bad_status", status="unknown"),
+        ProcessingJob(
+            project_id=project_id, job_type="zero_attempts", max_attempts=0
+        ),
+        ProcessingJob(
+            project_id=project_id, job_type="negative_attempts", attempts=-1
+        ),
+        ProcessingJob(
+            project_id=project_id,
+            job_type="attempts_over_max",
+            attempts=4,
+            max_attempts=3,
+        ),
+        ProcessingJob(
+            project_id=project_id,
+            job_type="negative_retries",
+            retry_count=-1,
+        ),
+        ProcessingJob(
+            project_id=project_id,
+            job_type="long_error",
+            last_error="x" * 2001,
+        ),
+    ]
+    for invalid_job in invalid_jobs:
+        db_session.add(invalid_job)
+        with pytest.raises(IntegrityError):
+            await db_session.commit()
+        await db_session.rollback()
+
+    # Deleting a project cascades its processing jobs.
+    await db_session.execute(delete(Project).where(Project.id == project_id))
+    await db_session.commit()
+    remaining_jobs = await db_session.scalar(
+        select(func.count())
+        .select_from(ProcessingJob)
+        .where(ProcessingJob.project_id == project_id)
+    )
+    assert remaining_jobs == 0

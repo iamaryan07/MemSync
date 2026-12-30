@@ -28,6 +28,8 @@ from app.database.models import OPENCODE_AGENT_ID
 MIGRATION_DATABASE_NAME = "memsync_migration_test"
 PHASE1_REVISION = "0001_initial_schema"
 PHASE2_REVISION = "0002_phase2_memory_schema"
+PHASE3_REVISION = "0003_phase2_processing_jobs"
+HEAD_REVISION = PHASE3_REVISION
 
 
 def _alembic_config(database_url: str) -> AlembicConfig:
@@ -440,7 +442,62 @@ async def _assert_phase2_migration(
     try:
         async with engine.connect() as conn:
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == PHASE2_REVISION
+            assert revision == HEAD_REVISION
+
+            # --- Durable processing jobs schema ---------------------------
+            tables = {
+                row["tablename"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
+                )
+            }
+            assert "processing_jobs" in tables
+            job_columns = {
+                row["column_name"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'processing_jobs'",
+                )
+            }
+            assert {
+                "id",
+                "project_id",
+                "job_type",
+                "payload",
+                "deduplication_key",
+                "status",
+                "attempts",
+                "retry_count",
+                "max_attempts",
+                "last_error",
+                "next_retry_at",
+                "processing_started_at",
+                "processing_finished_at",
+                "worker_id",
+                "lease_token",
+                "lease_expires_at",
+                "created_at",
+                "updated_at",
+            } <= job_columns
+            job_indexes = {
+                row["indexname"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename = 'processing_jobs'",
+                )
+            }
+            assert {
+                "uq_processing_jobs_project_dedup",
+                "uq_processing_jobs_global_dedup",
+                "ix_processing_jobs_claim",
+                "ix_processing_jobs_status_lease",
+                "ix_processing_jobs_project_status",
+                "ix_processing_jobs_type_status",
+            } <= job_indexes
+            assert await conn.scalar(text("SELECT COUNT(*) FROM processing_jobs")) == 0
 
             # --- Phase 1 data and relationships remain intact -------------
             current_phase1 = await _phase1_snapshot(database_url)
@@ -713,6 +770,7 @@ async def _assert_phase1_rollback(
             assert "memory_relations" in tables
             assert "memory_evidence" not in tables
             assert "memory_lifecycle_transitions" not in tables
+            assert "processing_jobs" not in tables
 
             memory_columns = {
                 row["column_name"]
@@ -832,5 +890,81 @@ def test_populated_phase1_upgrade_backfill_and_rollback(
             await engine.dispose()
 
     revision, evidence_count = asyncio.run(_count_backfill())
-    assert revision == PHASE2_REVISION
+    assert revision == HEAD_REVISION
     assert evidence_count == 4
+
+
+def test_processing_jobs_migration_downgrade_to_phase2(
+    migration_database_url: str,
+) -> None:
+    config = _alembic_config(migration_database_url)
+    alembic_command.upgrade(config, "head")
+
+    async def _insert_job() -> None:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO processing_jobs (
+                            job_type, payload, deduplication_key, status,
+                            attempts, retry_count, max_attempts, worker_id,
+                            lease_token, lease_expires_at
+                        )
+                        VALUES (
+                            'extract_events', CAST('{"event_id": "evt_1"}' AS jsonb),
+                            'project:evt_1', 'processing', 1, 0, 3, 'worker-1',
+                            gen_random_uuid(), now() + interval '1 minute'
+                        )
+                        """
+                    )
+                )
+                count = await conn.scalar(text("SELECT COUNT(*) FROM processing_jobs"))
+                assert count == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_insert_job())
+    alembic_command.downgrade(config, PHASE2_REVISION)
+
+    async def _check_removed() -> None:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.connect() as conn:
+                revision = await conn.scalar(
+                    text("SELECT version_num FROM alembic_version")
+                )
+                assert revision == PHASE2_REVISION
+                table = await conn.scalar(
+                    text(
+                        "SELECT to_regclass('public.processing_jobs') IS NOT NULL"
+                    )
+                )
+                assert table is False
+                memories_table = await conn.scalar(
+                    text("SELECT to_regclass('public.memories') IS NOT NULL")
+                )
+                assert memories_table is True
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_check_removed())
+    alembic_command.upgrade(config, "head")
+
+    async def _check_recreated() -> None:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.connect() as conn:
+                revision = await conn.scalar(
+                    text("SELECT version_num FROM alembic_version")
+                )
+                assert revision == HEAD_REVISION
+                assert (
+                    await conn.scalar(text("SELECT COUNT(*) FROM processing_jobs"))
+                    == 0
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_check_recreated())

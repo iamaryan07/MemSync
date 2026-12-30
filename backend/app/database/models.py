@@ -10,10 +10,11 @@ Phase 1 tables (preserved):
 - memory_versions: immutable snapshots for memory provenance.
 - memory_relations: typed links between memories.
 
-Phase 2 additions in this migration:
+Phase 2 additions:
 - memory_evidence: multiple source events/provenance per memory.
 - memory_lifecycle_transitions: audit trail of lifecycle/deletion actions.
 - Full-text search vector on memories.
+- processing_jobs: durable PostgreSQL-backed processing job/outbox state.
 """
 
 from __future__ import annotations
@@ -601,3 +602,115 @@ class MemoryLifecycleTransition(Base):
     created_at: Mapped[datetime] = _created_at()
 
     memory: Mapped[Memory | None] = relationship()
+
+
+class ProcessingJob(Base):
+    """Durable PostgreSQL-backed processing job/outbox record."""
+
+    __tablename__ = "processing_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'failed')",
+            name="status_valid",
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("retry_count >= 0", name="retry_count_non_negative"),
+        CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
+        CheckConstraint(
+            "attempts <= max_attempts", name="attempts_within_max"
+        ),
+        CheckConstraint(
+            "last_error IS NULL OR char_length(last_error) <= 2000",
+            name="last_error_bounded",
+        ),
+        Index(
+            "uq_processing_jobs_project_dedup",
+            "project_id",
+            "job_type",
+            "deduplication_key",
+            unique=True,
+            postgresql_where=text(
+                "project_id IS NOT NULL AND deduplication_key IS NOT NULL"
+            ),
+        ),
+        Index(
+            "uq_processing_jobs_global_dedup",
+            "job_type",
+            "deduplication_key",
+            unique=True,
+            postgresql_where=text(
+                "project_id IS NULL AND deduplication_key IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_processing_jobs_claim",
+            "status",
+            "next_retry_at",
+            "created_at",
+        ),
+        Index(
+            "ix_processing_jobs_status_lease",
+            "status",
+            "lease_expires_at",
+        ),
+        Index(
+            "ix_processing_jobs_project_status",
+            "project_id",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_processing_jobs_type_status",
+            "job_type",
+            "status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    job_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    deduplication_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="pending",
+        server_default=text("'pending'"),
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default=text("3")
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    processing_finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    worker_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()

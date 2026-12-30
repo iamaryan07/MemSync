@@ -205,6 +205,9 @@ def test_phase2_defaults_are_safe_and_overridable(
     assert defaults.memory_expiration_protect_importance == pytest.approx(0.8)
     assert defaults.deleted_memory_retention_days == 30
     assert defaults.processing_job_max_attempts == 3
+    assert defaults.processing_job_lease_seconds == 60
+    assert defaults.processing_job_retry_base_seconds == 30
+    assert defaults.processing_job_retry_max_seconds == 3600
     assert defaults.llm_provider == "disabled"
     assert defaults.embedding_provider == "disabled"
     assert defaults.retrieval_candidate_limit == 100
@@ -224,6 +227,10 @@ def test_phase2_defaults_are_safe_and_overridable(
     monkeypatch.setenv("MEMSYNC_SEMANTIC_MEMORY_EXPIRATION_DAYS", "45")
     monkeypatch.setenv("MEMSYNC_MEMORY_EXPIRATION_PROTECT_IMPORTANCE", "0.65")
     monkeypatch.setenv("MEMSYNC_CONTEXT_TOKEN_BUDGET", "1500")
+    monkeypatch.setenv("MEMSYNC_PROCESSING_JOB_MAX_ATTEMPTS", "5")
+    monkeypatch.setenv("MEMSYNC_PROCESSING_JOB_LEASE_SECONDS", "90")
+    monkeypatch.setenv("MEMSYNC_PROCESSING_JOB_RETRY_BASE_SECONDS", "15")
+    monkeypatch.setenv("MEMSYNC_PROCESSING_JOB_RETRY_MAX_SECONDS", "600")
 
     overridden = Settings(_env_file=None)
     assert overridden.auto_activate_deterministic is True
@@ -234,3 +241,7 @@ def test_phase2_defaults_are_safe_and_overridable(
     assert overridden.semantic_memory_expiration_days == 45
     assert overridden.memory_expiration_protect_importance == pytest.approx(0.65)
     assert overridden.context_token_budget == 1500
+    assert overridden.processing_job_max_attempts == 5
+    assert overridden.processing_job_lease_seconds == 90
+    assert overridden.processing_job_retry_base_seconds == 15
+    assert overridden.processing_job_retry_max_seconds == 600
