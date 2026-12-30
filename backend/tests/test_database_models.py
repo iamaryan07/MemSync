@@ -12,8 +12,11 @@ from app.database.models import (
     Agent,
     Event,
     Memory,
+    MemoryEvidence,
+    MemoryLifecycleTransition,
     MemoryRelation,
     MemoryVersion,
+    OPENCODE_AGENT_ID,
     Project,
     Session,
 )
@@ -24,6 +27,8 @@ EXPECTED_TABLES = {
     "sessions",
     "events",
     "memories",
+    "memory_evidence",
+    "memory_lifecycle_transitions",
     "memory_versions",
     "memory_relations",
 }
@@ -62,7 +67,7 @@ async def test_all_tables_extension_and_seed_agents_exist(db_session: AsyncSessi
     agent_names = (
         await db_session.execute(select(Agent.name).order_by(Agent.name))
     ).scalars().all()
-    assert list(agent_names) == ["claude", "codex"]
+    assert list(agent_names) == ["claude", "codex", "opencode"]
 
 
 async def test_project_session_event_jsonb_roundtrip(db_session: AsyncSession) -> None:
@@ -345,4 +350,202 @@ async def test_deleting_project_cascades_to_related_records(
 
     # Agents are global reference data and must not be removed.
     agent_count = await db_session.scalar(select(func.count()).select_from(Agent))
-    assert agent_count == 2
+    assert agent_count == 3
+
+
+async def test_phase2_memory_defaults_constraints_and_search_vector(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Phase2Defaults")
+    project_id = project.id
+    assert project.memory_revision == 0
+
+    memory = Memory(
+        project_id=project_id,
+        title="JWT authentication",
+        content="Use PostgreSQL full text search for tokens",
+        memory_type="architecture",
+        category="semantic",
+        embedding_provider="test",
+        embedding_model="test-model",
+    )
+    db_session.add(memory)
+    await db_session.commit()
+    await db_session.refresh(memory)
+
+    assert memory.status == "active"
+    assert memory.confidence == 1.0
+    assert memory.importance == 0.5
+    assert memory.extraction_method == "explicit"
+    assert memory.user_confirmed is True
+    assert memory.version == 1
+    assert memory.deleted_at is None
+    assert memory.purge_after is None
+    assert memory.embedding_provider == "test"
+    assert memory.embedding_model == "test-model"
+    assert memory.search_vector is not None
+    memory_id = memory.id
+    matches = await db_session.scalar(
+        select(func.count())
+        .select_from(Memory)
+        .where(
+            Memory.id == memory_id,
+            text("search_vector @@ websearch_to_tsquery('english', 'PostgreSQL')"),
+        )
+    )
+    assert matches == 1
+
+    invalid_memories = [
+        {"category": "unknown"},
+        {"status": "deleted"},
+        {"confidence": 1.1},
+        {"confidence": -0.1},
+        {"importance": 1.1},
+        {"importance": -0.1},
+        {"extraction_method": "backfill"},
+        {"version": 0},
+    ]
+    for overrides in invalid_memories:
+        db_session.add(
+            Memory(
+                project_id=project_id,
+                title="Invalid",
+                content="Invalid",
+                memory_type="note",
+                **overrides,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await db_session.commit()
+        await db_session.rollback()
+
+    invalid_version = MemoryVersion(
+        memory_id=memory_id,
+        version=2,
+        title="Invalid",
+        content="Invalid",
+        memory_type="note",
+        status="deleted",
+    )
+    db_session.add(invalid_version)
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+async def test_phase2_evidence_and_lifecycle_models(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Phase2Provenance")
+    project_id = project.id
+    claude = await _get_agent(db_session, "claude")
+    agent_id = claude.id
+    session_row = Session(project_id=project_id, agent_id=agent_id)
+    db_session.add(session_row)
+    await db_session.commit()
+    session_id = session_row.id
+
+    event = Event(
+        event_id="evt_phase2_evidence_1",
+        project_id=project_id,
+        session_id=session_id,
+        agent_id=agent_id,
+        event_type="decision_recorded",
+        payload={"decision": "Use FastAPI"},
+        timestamp=datetime.now(timezone.utc),
+    )
+    memory = Memory(
+        project_id=project_id,
+        title="FastAPI",
+        content="Use FastAPI",
+        memory_type="decision",
+        source_agent_id=agent_id,
+        source_session_id=session_id,
+    )
+    db_session.add_all([event, memory])
+    await db_session.commit()
+    event_id = event.id
+    external_event_id = event.event_id
+    memory_id = memory.id
+
+    evidence = MemoryEvidence(
+        memory_id=memory_id,
+        project_id=project_id,
+        event_id=event_id,
+        event_external_id=external_event_id,
+        source_session_id=session_id,
+        source_agent_id=agent_id,
+        evidence_type="explicit",
+        quote="Use FastAPI",
+        evidence_metadata={"channel": "test"},
+    )
+    transition = MemoryLifecycleTransition(
+        memory_id=memory_id,
+        project_id=project_id,
+        action="create",
+        from_status=None,
+        to_status="active",
+        actor="test",
+        memory_version=1,
+        memory_title=memory.title,
+        transition_metadata={"source": "test"},
+    )
+    db_session.add_all([evidence, transition])
+    await db_session.commit()
+    await db_session.refresh(evidence)
+    await db_session.refresh(transition)
+    transition_id = transition.id
+
+    assert evidence.memory_id == memory_id
+    assert evidence.event_external_id == external_event_id
+    assert evidence.evidence_metadata == {"channel": "test"}
+    assert transition.memory_id == memory_id
+    assert transition.transition_metadata == {"source": "test"}
+
+    # The same evidence type for the same memory/event is rejected, including
+    # NULL-event evidence (NULLS NOT DISTINCT).
+    db_session.add(
+        MemoryEvidence(
+            memory_id=memory_id,
+            project_id=project_id,
+            event_id=event_id,
+            evidence_type="explicit",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    db_session.add_all(
+        [
+            MemoryEvidence(
+                memory_id=memory_id,
+                project_id=project_id,
+                event_id=None,
+                evidence_type="note",
+            ),
+            MemoryEvidence(
+                memory_id=memory_id,
+                project_id=project_id,
+                event_id=None,
+                evidence_type="note",
+            ),
+        ]
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    assert OPENCODE_AGENT_ID == "00000000-0000-4000-8000-000000000003"
+    opencode = await _get_agent(db_session, "opencode")
+    assert str(opencode.id) == OPENCODE_AGENT_ID
+
+    # Deleting a memory preserves the append-only transition via SET NULL.
+    stored_memory = await db_session.get(Memory, memory_id)
+    assert stored_memory is not None
+    await db_session.delete(stored_memory)
+    await db_session.commit()
+    remaining = await db_session.get(MemoryLifecycleTransition, transition_id)
+    assert remaining is not None
+    assert remaining.memory_id is None
+    assert remaining.memory_title == "FastAPI"

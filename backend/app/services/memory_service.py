@@ -14,7 +14,15 @@ from app.core.redaction import redact_text
 from app.database.models import Agent, Event, Memory, MemoryVersion, Session as DBSession
 from app.schemas.context import ProjectContext, ProjectCounts
 from app.schemas.event import EventRead
-from app.schemas.memory import MemoryCreate, MemoryRead, MemoryType, MemoryUpdate
+from app.schemas.memory import (
+    ExtractionMethod,
+    MemoryCreate,
+    MemoryRead,
+    MemoryStatus,
+    MemoryType,
+    MemoryUpdate,
+    category_for_memory_type,
+)
 from app.schemas.project import ProjectRead
 from app.services import event_service
 from app.services.agent_service import get_agent_by_name
@@ -64,6 +72,7 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
 
     source_agent: Agent | None = None
     source_event_id: uuid.UUID | None = None
+    source_session_id: uuid.UUID | None = None
 
     if data.source_event_id is not None:
         source_event = await get_event(session, data.source_event_id)
@@ -72,6 +81,7 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
                 f"Source event {source_event.id} belongs to another project."
             )
         source_event_id = source_event.id
+        source_session_id = source_event.session_id
         source_agent = source_event.agent
         if data.source_agent is not None:
             explicit_agent = await get_agent_by_name(session, data.source_agent)
@@ -87,14 +97,23 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
     title = redact_text(data.title)
     content = redact_text(data.content)
     memory_type = data.memory_type.value
+    category = category_for_memory_type(memory_type).value
 
     memory = Memory(
         project_id=project_id,
         title=title,
         content=content,
         memory_type=memory_type,
+        category=category,
+        status=MemoryStatus.ACTIVE.value,
+        confidence=1.0,
+        importance=0.5,
+        extraction_method=ExtractionMethod.EXPLICIT.value,
+        user_confirmed=True,
         source_agent_id=source_agent_id,
         source_event_id=source_event_id,
+        source_session_id=source_session_id,
+        version=1,
     )
     memory.versions.append(
         MemoryVersion(
@@ -102,8 +121,15 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
             title=title,
             content=content,
             memory_type=memory_type,
+            category=category,
+            status=MemoryStatus.ACTIVE.value,
+            confidence=1.0,
+            importance=0.5,
+            extraction_method=ExtractionMethod.EXPLICIT.value,
+            user_confirmed=True,
             source_agent_id=source_agent_id,
             source_event_id=source_event_id,
+            source_session_id=source_session_id,
         )
     )
     session.add(memory)
@@ -153,28 +179,37 @@ async def update_memory(
     new_type = (
         data.memory_type.value if data.memory_type is not None else memory.memory_type
     )
+    new_category = (
+        category_for_memory_type(new_type).value
+        if data.memory_type is not None
+        else memory.category
+    )
 
-    if (new_title, new_content, new_type) == (
+    if (new_title, new_content, new_type, new_category) == (
         memory.title,
         memory.content,
         memory.memory_type,
+        memory.category,
     ):
         # No effective change: release the row lock and return current state.
         await session.commit()
         return await get_memory(session, memory_id)
 
-    max_version = await session.scalar(
-        select(func.coalesce(func.max(MemoryVersion.version), 0)).where(
-            MemoryVersion.memory_id == memory_id
-        )
-    )
-    next_version = int(max_version or 0) + 1
+    next_version = memory.version + 1
     source_agent_id = memory.source_agent_id
     source_event_id = memory.source_event_id
+    source_session_id = memory.source_session_id
+    status = memory.status
+    confidence = memory.confidence
+    importance = memory.importance
+    extraction_method = memory.extraction_method
+    user_confirmed = memory.user_confirmed
 
     memory.title = new_title
     memory.content = new_content
     memory.memory_type = new_type
+    memory.category = new_category
+    memory.version = next_version
     session.add(
         MemoryVersion(
             memory_id=memory_id,
@@ -182,8 +217,15 @@ async def update_memory(
             title=new_title,
             content=new_content,
             memory_type=new_type,
+            category=new_category,
+            status=status,
+            confidence=confidence,
+            importance=importance,
+            extraction_method=extraction_method,
+            user_confirmed=user_confirmed,
             source_agent_id=source_agent_id,
             source_event_id=source_event_id,
+            source_session_id=source_session_id,
         )
     )
     try:

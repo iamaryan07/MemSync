@@ -113,6 +113,102 @@ class Settings(BaseSettings):
         validation_alias="MEMSYNC_CONFIG_DIR",
     )
 
+    # --- Phase 2: memory engine policy ------------------------------------
+    auto_activate_deterministic: bool = Field(
+        default=False, validation_alias="MEMSYNC_AUTO_ACTIVATE_DETERMINISTIC"
+    )
+    auto_activate_min_confidence: float = Field(
+        default=0.9, validation_alias="MEMSYNC_AUTO_ACTIVATE_MIN_CONFIDENCE"
+    )
+    working_memory_expiration_hours: int = Field(
+        default=168, validation_alias="MEMSYNC_WORKING_MEMORY_EXPIRATION_HOURS"
+    )
+    episodic_memory_expiration_days: int = Field(
+        default=180, validation_alias="MEMSYNC_EPISODIC_MEMORY_EXPIRATION_DAYS"
+    )
+    deleted_memory_retention_days: int = Field(
+        default=30, validation_alias="MEMSYNC_DELETED_MEMORY_RETENTION_DAYS"
+    )
+
+    # --- Phase 2: durable processing --------------------------------------
+    processing_job_max_attempts: int = Field(
+        default=3, validation_alias="MEMSYNC_PROCESSING_JOB_MAX_ATTEMPTS"
+    )
+    processing_job_lease_seconds: int = Field(
+        default=60, validation_alias="MEMSYNC_PROCESSING_JOB_LEASE_SECONDS"
+    )
+    processing_job_retry_base_seconds: int = Field(
+        default=30, validation_alias="MEMSYNC_PROCESSING_JOB_RETRY_BASE_SECONDS"
+    )
+    processing_job_retry_max_seconds: int = Field(
+        default=3600, validation_alias="MEMSYNC_PROCESSING_JOB_RETRY_MAX_SECONDS"
+    )
+    extraction_group_window_minutes: int = Field(
+        default=120, validation_alias="MEMSYNC_EXTRACTION_GROUP_WINDOW_MINUTES"
+    )
+
+    # --- Phase 2: optional providers (disabled by default) ----------------
+    llm_provider: str = Field(default="disabled", validation_alias="MEMSYNC_LLM_PROVIDER")
+    llm_model: str = Field(default="", validation_alias="MEMSYNC_LLM_MODEL")
+    llm_base_url: str = Field(
+        default="http://127.0.0.1:11434", validation_alias="MEMSYNC_LLM_BASE_URL"
+    )
+    llm_api_key: str | None = Field(default=None, validation_alias="MEMSYNC_LLM_API_KEY")
+    llm_timeout_seconds: float = Field(
+        default=30.0, validation_alias="MEMSYNC_LLM_TIMEOUT_SECONDS"
+    )
+    embedding_provider: str = Field(
+        default="disabled", validation_alias="MEMSYNC_EMBEDDING_PROVIDER"
+    )
+    embedding_model: str = Field(default="", validation_alias="MEMSYNC_EMBEDDING_MODEL")
+    embedding_base_url: str = Field(
+        default="http://127.0.0.1:11434", validation_alias="MEMSYNC_EMBEDDING_BASE_URL"
+    )
+    embedding_timeout_seconds: float = Field(
+        default=30.0, validation_alias="MEMSYNC_EMBEDDING_TIMEOUT_SECONDS"
+    )
+
+    # --- Phase 2: retrieval and context -----------------------------------
+    retrieval_candidate_limit: int = Field(
+        default=100, validation_alias="MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT"
+    )
+    retrieval_cache_ttl_seconds: float = Field(
+        default=60.0, validation_alias="MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS"
+    )
+    retrieval_cache_max_entries: int = Field(
+        default=512, validation_alias="MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES"
+    )
+    retrieval_weight_keyword: float = Field(
+        default=0.40, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD"
+    )
+    retrieval_weight_semantic: float = Field(
+        default=0.30, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_SEMANTIC"
+    )
+    retrieval_weight_importance: float = Field(
+        default=0.15, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_IMPORTANCE"
+    )
+    retrieval_weight_confidence: float = Field(
+        default=0.10, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_CONFIDENCE"
+    )
+    retrieval_weight_recency: float = Field(
+        default=0.05, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_RECENCY"
+    )
+    semantic_max_distance: float = Field(
+        default=0.45, validation_alias="MEMSYNC_SEMANTIC_MAX_DISTANCE"
+    )
+    context_token_budget: int = Field(
+        default=2000, validation_alias="MEMSYNC_CONTEXT_TOKEN_BUDGET"
+    )
+    hook_context_token_budget: int = Field(
+        default=1200, validation_alias="MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET"
+    )
+    context_tokenizer: str = Field(
+        default="auto", validation_alias="MEMSYNC_CONTEXT_TOKENIZER"
+    )
+    context_fallback_chars_per_token: int = Field(
+        default=4, validation_alias="MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN"
+    )
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:

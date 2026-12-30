@@ -20,6 +20,38 @@ _CONFIG_ENV_VARS = (
     "MEMSYNC_LOG_LEVEL",
     "MEMSYNC_CONFIG_DIR",
     "MEMSYNC_ENV_FILE",
+    "MEMSYNC_AUTO_ACTIVATE_DETERMINISTIC",
+    "MEMSYNC_AUTO_ACTIVATE_MIN_CONFIDENCE",
+    "MEMSYNC_WORKING_MEMORY_EXPIRATION_HOURS",
+    "MEMSYNC_EPISODIC_MEMORY_EXPIRATION_DAYS",
+    "MEMSYNC_DELETED_MEMORY_RETENTION_DAYS",
+    "MEMSYNC_PROCESSING_JOB_MAX_ATTEMPTS",
+    "MEMSYNC_PROCESSING_JOB_LEASE_SECONDS",
+    "MEMSYNC_PROCESSING_JOB_RETRY_BASE_SECONDS",
+    "MEMSYNC_PROCESSING_JOB_RETRY_MAX_SECONDS",
+    "MEMSYNC_EXTRACTION_GROUP_WINDOW_MINUTES",
+    "MEMSYNC_LLM_PROVIDER",
+    "MEMSYNC_LLM_MODEL",
+    "MEMSYNC_LLM_BASE_URL",
+    "MEMSYNC_LLM_API_KEY",
+    "MEMSYNC_LLM_TIMEOUT_SECONDS",
+    "MEMSYNC_EMBEDDING_PROVIDER",
+    "MEMSYNC_EMBEDDING_MODEL",
+    "MEMSYNC_EMBEDDING_BASE_URL",
+    "MEMSYNC_EMBEDDING_TIMEOUT_SECONDS",
+    "MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT",
+    "MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS",
+    "MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES",
+    "MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD",
+    "MEMSYNC_RETRIEVAL_WEIGHT_SEMANTIC",
+    "MEMSYNC_RETRIEVAL_WEIGHT_IMPORTANCE",
+    "MEMSYNC_RETRIEVAL_WEIGHT_CONFIDENCE",
+    "MEMSYNC_RETRIEVAL_WEIGHT_RECENCY",
+    "MEMSYNC_SEMANTIC_MAX_DISTANCE",
+    "MEMSYNC_CONTEXT_TOKEN_BUDGET",
+    "MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET",
+    "MEMSYNC_CONTEXT_TOKENIZER",
+    "MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN",
 )
 
 
@@ -155,3 +187,42 @@ def test_invalid_log_level_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValueError, match="Unknown log level"):
         Settings(_env_file=None)
+
+
+def test_phase2_defaults_are_safe_and_overridable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_config_env(monkeypatch)
+
+    defaults = Settings(_env_file=None)
+    assert defaults.auto_activate_deterministic is False
+    assert defaults.auto_activate_min_confidence == 0.9
+    assert defaults.working_memory_expiration_hours == 168
+    assert defaults.episodic_memory_expiration_days == 180
+    assert defaults.deleted_memory_retention_days == 30
+    assert defaults.processing_job_max_attempts == 3
+    assert defaults.llm_provider == "disabled"
+    assert defaults.embedding_provider == "disabled"
+    assert defaults.retrieval_candidate_limit == 100
+    assert defaults.retrieval_weight_keyword == pytest.approx(0.40)
+    assert defaults.retrieval_weight_semantic == pytest.approx(0.30)
+    assert defaults.retrieval_weight_importance == pytest.approx(0.15)
+    assert defaults.retrieval_weight_confidence == pytest.approx(0.10)
+    assert defaults.retrieval_weight_recency == pytest.approx(0.05)
+    assert defaults.context_token_budget == 2000
+    assert defaults.hook_context_token_budget == 1200
+
+    monkeypatch.setenv("MEMSYNC_AUTO_ACTIVATE_DETERMINISTIC", "true")
+    monkeypatch.setenv("MEMSYNC_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("MEMSYNC_LLM_MODEL", "qwen2.5-coder")
+    monkeypatch.setenv("MEMSYNC_EMBEDDING_PROVIDER", "ollama")
+    monkeypatch.setenv("MEMSYNC_EMBEDDING_MODEL", "nomic-embed-text")
+    monkeypatch.setenv("MEMSYNC_CONTEXT_TOKEN_BUDGET", "1500")
+
+    overridden = Settings(_env_file=None)
+    assert overridden.auto_activate_deterministic is True
+    assert overridden.llm_provider == "ollama"
+    assert overridden.llm_model == "qwen2.5-coder"
+    assert overridden.embedding_provider == "ollama"
+    assert overridden.embedding_model == "nomic-embed-text"
+    assert overridden.context_token_budget == 1500

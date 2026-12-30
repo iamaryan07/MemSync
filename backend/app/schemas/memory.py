@@ -26,6 +26,42 @@ class MemoryType(str, Enum):
     OTHER = "other"
 
 
+class MemoryCategory(str, Enum):
+    """Primary Phase 2 memory categories."""
+
+    WORKING = "working"
+    SEMANTIC = "semantic"
+    EPISODIC = "episodic"
+
+
+class MemoryStatus(str, Enum):
+    """Memory lifecycle states."""
+
+    CANDIDATE = "candidate"
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    DISPUTED = "disputed"
+    EXPIRED = "expired"
+
+
+class ExtractionMethod(str, Enum):
+    """How a memory was produced."""
+
+    EXPLICIT = "explicit"
+    DETERMINISTIC = "deterministic"
+    LLM = "llm"
+
+
+def category_for_memory_type(memory_type: MemoryType | str) -> MemoryCategory:
+    """Map a Phase 1 memory type to its Phase 2 primary category."""
+    raw = memory_type.value if isinstance(memory_type, MemoryType) else str(memory_type)
+    if raw == MemoryType.TASK.value:
+        return MemoryCategory.WORKING
+    if raw == MemoryType.BUGFIX.value:
+        return MemoryCategory.EPISODIC
+    return MemoryCategory.SEMANTIC
+
+
 class MemoryCreate(BaseModel):
     """Payload for explicitly creating a memory."""
 
@@ -66,16 +102,30 @@ class MemoryUpdate(BaseModel):
 
 
 class MemoryRead(ORMBaseModel):
-    """Serialized memory with provenance."""
+    """Serialized memory with provenance and Phase 2 metadata."""
 
     id: uuid.UUID
     project_id: uuid.UUID
     title: str
     content: str
     memory_type: MemoryType
+    category: MemoryCategory = MemoryCategory.SEMANTIC
+    status: MemoryStatus = MemoryStatus.ACTIVE
+    confidence: float = 1.0
+    importance: float = 0.5
+    extraction_method: ExtractionMethod = ExtractionMethod.EXPLICIT
+    user_confirmed: bool = True
     source_agent_id: uuid.UUID | None
     source_agent: str | None
     source_event_id: uuid.UUID | None
+    source_session_id: uuid.UUID | None = None
+    embedding_provider: str | None = None
+    embedding_model: str | None = None
+    version: int = 1
+    deleted_at: datetime | None = None
+    deleted_by: str | None = None
+    deletion_reason: str | None = None
+    purge_after: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -92,9 +142,23 @@ class MemoryRead(ORMBaseModel):
             "title": data.title,
             "content": data.content,
             "memory_type": data.memory_type,
+            "category": data.category,
+            "status": data.status,
+            "confidence": data.confidence,
+            "importance": data.importance,
+            "extraction_method": data.extraction_method,
+            "user_confirmed": data.user_confirmed,
             "source_agent_id": data.source_agent_id,
             "source_agent": data.source_agent_name,
             "source_event_id": data.source_event_id,
+            "source_session_id": data.source_session_id,
+            "embedding_provider": data.embedding_provider,
+            "embedding_model": data.embedding_model,
+            "version": data.version,
+            "deleted_at": data.deleted_at,
+            "deleted_by": data.deleted_by,
+            "deletion_reason": data.deletion_reason,
+            "purge_after": data.purge_after,
             "created_at": data.created_at,
             "updated_at": data.updated_at,
         }

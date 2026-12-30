@@ -16,7 +16,8 @@ telemetry or frontend are required.
 ## What Phase 1 includes
 
 - **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
-  with a persistent Docker volume. Schema managed by Alembic (7 tables).
+  with a persistent Docker volume. Schema managed by Alembic (Phase 1 baseline
+  plus the Phase 2 schema-foundation migration `0002_phase2_memory_schema`).
 - **Universal event system** with validation, normalization, project/session
   association, race-safe duplicate prevention (`event_id` unique) and secret
   redaction before persistence.
@@ -34,7 +35,23 @@ telemetry or frontend are required.
   isolated in adapters and integration modules.
 - **Automated tests** covering services, API, MCP protocol (including a real
   stdio subprocess), CLI, both adapters/hook runners, integration config
-  writers and the Phase 1 acceptance workflows (Tests 1–7).
+  writers, the Phase 1 acceptance workflows (Tests 1–7) and Phase 2 migration
+  upgrade/backfill/rollback against a populated database.
+
+### Phase 2 progress
+
+Milestone 2 (Phase 2 schema foundation and backfill) is implemented in
+`0002_phase2_memory_schema`. It adds memory categories, lifecycle statuses,
+confidence/importance, extraction method and user-confirmation metadata,
+source-session provenance, embedding provider/model identity, optimistic-lock
+versioning, deletion/retention metadata, project memory revision, full-text
+search indexing, multi-source evidence, lifecycle transition history and the
+seeded `opencode` agent. Existing Phase 1 rows and relationships are preserved
+and backfilled conservatively.
+
+The extraction, lifecycle service, retrieval, context assembly, conflict,
+consolidation, CLI, instruction and hook enhancements remain upcoming Phase 2
+milestones; current HTTP/MCP/CLI behavior stays Phase 1 compatible.
 
 ## Stack
 
@@ -156,6 +173,43 @@ logged.
 | `MEMSYNC_ENV_FILE` | — | Explicit `.env` file path used by MemSync and embedded into generated MCP/hook commands when set. |
 | `MEMSYNC_TEST_DATABASE_URL` | derived `memsync_test` | Optional pytest database URL; the database name must end with `_test` because the suite recreates it. |
 
+### Phase 2 policy settings
+
+These optional settings define Phase 2 safety and resource defaults. External
+providers remain disabled by default, and core MemSync behavior works without
+them. Later milestones wire the retrieval/context settings into their services.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MEMSYNC_AUTO_ACTIVATE_DETERMINISTIC` | `false` | Allow evidence-based auto-activation of deterministic extracted facts (LLM confidence alone never activates). |
+| `MEMSYNC_AUTO_ACTIVATE_MIN_CONFIDENCE` | `0.9` | Minimum deterministic confidence for auto-activation when enabled. |
+| `MEMSYNC_WORKING_MEMORY_EXPIRATION_HOURS` | `168` | Default working-memory expiration window. |
+| `MEMSYNC_EPISODIC_MEMORY_EXPIRATION_DAYS` | `180` | Default episodic-memory expiration window. |
+| `MEMSYNC_DELETED_MEMORY_RETENTION_DAYS` | `30` | Retention period before user-deleted memories become purge-eligible. |
+| `MEMSYNC_PROCESSING_JOB_MAX_ATTEMPTS` | `3` | Maximum durable processing attempts. |
+| `MEMSYNC_PROCESSING_JOB_LEASE_SECONDS` | `60` | Worker lease duration for durable jobs. |
+| `MEMSYNC_PROCESSING_JOB_RETRY_BASE_SECONDS` | `30` | Base delay for retry backoff. |
+| `MEMSYNC_PROCESSING_JOB_RETRY_MAX_SECONDS` | `3600` | Maximum retry delay. |
+| `MEMSYNC_EXTRACTION_GROUP_WINDOW_MINUTES` | `120` | Event grouping window for extraction. |
+| `MEMSYNC_LLM_PROVIDER` | `disabled` | Optional LLM provider (`ollama` or OpenAI-compatible implementations when configured). |
+| `MEMSYNC_LLM_MODEL` | empty | Optional LLM model name. |
+| `MEMSYNC_LLM_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible endpoint. |
+| `MEMSYNC_LLM_API_KEY` | unset | Optional API key for an explicitly configured provider; never logged or stored in memories. |
+| `MEMSYNC_LLM_TIMEOUT_SECONDS` | `30` | LLM request timeout. |
+| `MEMSYNC_EMBEDDING_PROVIDER` | `disabled` | Optional embedding provider; semantic retrieval stays off while disabled. |
+| `MEMSYNC_EMBEDDING_MODEL` | empty | Optional embedding model identity stored with vectors. |
+| `MEMSYNC_EMBEDDING_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible embedding endpoint. |
+| `MEMSYNC_EMBEDDING_TIMEOUT_SECONDS` | `30` | Embedding request timeout. |
+| `MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT` | `100` | Bounded candidate set for hybrid retrieval. |
+| `MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS` | `60` | Project-revision-keyed retrieval cache TTL. |
+| `MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES` | `512` | In-process retrieval cache size bound. |
+| `MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD` / `_SEMANTIC` / `_IMPORTANCE` / `_CONFIDENCE` / `_RECENCY` | `0.40` / `0.30` / `0.15` / `0.10` / `0.05` | Hybrid ranking signal weights. |
+| `MEMSYNC_SEMANTIC_MAX_DISTANCE` | `0.45` | Maximum cosine distance for semantic matches. |
+| `MEMSYNC_CONTEXT_TOKEN_BUDGET` | `2000` | Hard token budget for assembled context. |
+| `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` | `1200` | Smaller hard token budget for hook context injection. |
+| `MEMSYNC_CONTEXT_TOKENIZER` | `auto` | Tokenizer selection (`auto` uses deterministic fallback when unavailable). |
+| `MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN` | `4` | Documented deterministic token-count fallback divisor. |
+
 Docker Compose binds PostgreSQL to `127.0.0.1:${POSTGRES_PORT:-5432}:5432` and
 stores data in the named volume `memsync_pgdata`.
 
@@ -191,7 +245,7 @@ CLI (memsync) ──────────────────────
 
 ### Database schema
 
-The initial Alembic migration creates seven tables:
+`0001_initial_schema` creates the seven Phase 1 tables and remains immutable:
 
 1. `projects` — registered projects with optional unique Git root path.
 2. `agents` — seeded `claude` and `codex` agent rows.
@@ -201,11 +255,34 @@ The initial Alembic migration creates seven tables:
 5. `memories` — explicit project memories with type and optional source
    agent/event provenance.
 6. `memory_versions` — immutable snapshots created on memory creation/update.
-7. `memory_relations` — version/schema support for future memory linking
-   (relations API is not part of Phase 1).
+7. `memory_relations` — typed links between memories.
 
-Vector column support is present for future semantic retrieval, but embeddings
-are not generated or required in Phase 1.
+`0002_phase2_memory_schema` adds Phase 2 schema foundations without changing
+the Phase 1 migration:
+
+- `projects.memory_revision` for transactional revision-based invalidation.
+- Memory classification/lifecycle fields: `category` (`working`, `semantic`,
+  `episodic`), `status` (`candidate`, `active`, `superseded`, `disputed`,
+  `expired`), `confidence`, `importance`, `extraction_method`
+  (`explicit`, `deterministic`, `llm`), `user_confirmed`, `source_session_id`,
+  `embedding_provider`, `embedding_model`, `version`, and deletion/retention
+  fields `deleted_at`, `deleted_by`, `deletion_reason`, `purge_after`.
+- Matching metadata snapshots on `memory_versions`.
+- A generated PostgreSQL full-text `search_vector` (title + content) with a GIN
+  index, plus lifecycle/category/source-agent/deleted/embedding-space indexes.
+- `memory_evidence` for multiple provenance/evidence links with an
+  evidence-type/memory/event uniqueness constraint.
+- `memory_lifecycle_transitions` as an append-only lifecycle/deletion audit
+  trail (retains title/version when a memory is later purged).
+- The seeded `opencode` agent row.
+
+Existing Phase 1 memories are backfilled conservatively: `task` becomes
+`working`, `bugfix` becomes `episodic`, and durable types become `semantic`;
+all existing rows are user-confirmed `active` explicit memories with confidence
+`1.0`, importance `0.5`, and `version` equal to the highest snapshot version.
+Backfill provenance is recorded in both new audit tables. The existing
+`vector(1536)` embedding column is preserved; embeddings remain optional and
+are not generated by default.
 
 ### Universal events and privacy
 
@@ -533,6 +610,12 @@ The suite uses a real PostgreSQL database named `memsync_test` (never SQLite).
 It is recreated and migrated once per pytest session; override the target with
 `MEMSYNC_TEST_DATABASE_URL` (the database name must end with `_test`).
 
+`backend/tests/test_migration_phase2.py` additionally creates a dedicated
+temporary `memsync_migration_test` database, upgrades a populated
+`0001_initial_schema` database to head, verifies preserved rows/relationships,
+backfilled classification/provenance and full-text search, then downgrades and
+re-upgrades. See `docs/phase2/milestone-2-schema-foundation.md`.
+
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
 
@@ -571,10 +654,12 @@ uv run pytest backend/tests/test_acceptance.py -q
 These are intentional scope boundaries or current agent limitations, documented
 honestly:
 
-- Memory creation is explicit (`save_memory` / API / services) and deterministic;
-  there is no LLM-powered extraction, classification, consolidation or conflict
-  detection. Search is deterministic literal term matching, not semantic/vector
-  search (the vector column is reserved for Phase 2).
+- Memory creation is explicit (`save_memory` / API / services) and deterministic.
+  The Phase 2 schema foundation is installed, but lifecycle services, automatic
+  extraction, LLM/embedding providers, hybrid retrieval, conflict detection,
+  consolidation and layered context assembly are delivered by later Phase 2
+  milestones. Search remains deterministic literal term matching for now, and
+  embeddings are stored only if explicitly supplied and are not generated.
 - Automatic hook capture is limited to what the agents actually expose. Neither
   integration auto-captures `task_started`, `decision_recorded`,
   `error_resolved` or `git_change`; record those explicitly with

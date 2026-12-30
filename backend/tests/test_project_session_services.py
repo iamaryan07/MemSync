@@ -95,7 +95,7 @@ def test_project_create_validation() -> None:
 
 async def test_agent_lookup(db_session: AsyncSession) -> None:
     agents = await agent_service.list_agents(db_session)
-    assert [agent.name for agent in agents] == ["claude", "codex"]
+    assert [agent.name for agent in agents] == ["claude", "codex", "opencode"]
 
     claude = await agent_service.get_agent_by_name(db_session, "  Claude ")
     assert isinstance(claude, Agent)

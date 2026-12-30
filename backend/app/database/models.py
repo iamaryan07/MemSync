@@ -1,13 +1,19 @@
-"""SQLAlchemy ORM models for the MemSync Phase 1 schema.
+"""SQLAlchemy ORM models for the MemSync Phase 2 schema.
 
-Tables:
-- projects: registered repositories/projects.
-- agents: known coding agents (claude, codex, ...).
+Phase 1 tables (preserved):
+- projects: registered repositories/projects (+ Phase 2 memory revision).
+- agents: known coding agents (claude, codex, opencode, ...).
 - sessions: an agent working session inside a project.
 - events: universal event log with idempotent external event IDs.
-- memories: project knowledge with provenance and optional embeddings.
+- memories: project knowledge with classification, lifecycle, provenance and
+  optional embeddings.
 - memory_versions: immutable snapshots for memory provenance.
 - memory_relations: typed links between memories.
+
+Phase 2 additions in this migration:
+- memory_evidence: multiple source events/provenance per memory.
+- memory_lifecycle_transitions: audit trail of lifecycle/deletion actions.
+- Full-text search vector on memories.
 """
 
 from __future__ import annotations
@@ -18,8 +24,12 @@ from typing import Any
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    BigInteger,
+    Boolean,
     CheckConstraint,
+    Computed,
     DateTime,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -30,10 +40,11 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, MappedColumn, mapped_column, relationship
 
 EMBEDDING_DIMENSION = 1536
+OPENCODE_AGENT_ID = "00000000-0000-4000-8000-000000000003"
 
 NAMING_CONVENTION = {
     "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -76,6 +87,12 @@ def _updated_at() -> MappedColumn[datetime]:
     )
 
 
+MEMORY_SEARCH_EXPRESSION = (
+    "to_tsvector('english'::regconfig, "
+    "coalesce(title, '') || ' ' || coalesce(content, ''))"
+)
+
+
 class Agent(Base):
     """A coding agent that can produce events and memories."""
 
@@ -97,6 +114,10 @@ class Project(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     root_path: Mapped[str | None] = mapped_column(String(1024), nullable=True, unique=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Incremented in the same transaction as every memory-affecting write.
+    memory_revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
 
@@ -227,12 +248,32 @@ class Memory(Base):
     __table_args__ = (
         Index("ix_memories_project_type", "project_id", "memory_type"),
         Index("ix_memories_project_updated", "project_id", "updated_at"),
+        Index("ix_memories_project_status", "project_id", "status"),
+        Index("ix_memories_project_category", "project_id", "category"),
+        Index("ix_memories_project_source_agent", "project_id", "source_agent_id"),
+        Index("ix_memories_deleted_at", "deleted_at"),
+        Index("ix_memories_embedding_space", "project_id", "embedding_provider", "embedding_model"),
         Index(
             "ix_memories_embedding_hnsw",
             "embedding",
             postgresql_using="hnsw",
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
+        Index("ix_memories_search_vector_gin", "search_vector", postgresql_using="gin"),
+        CheckConstraint(
+            "category IN ('working', 'semantic', 'episodic')", name="category_valid"
+        ),
+        CheckConstraint(
+            "status IN ('candidate', 'active', 'superseded', 'disputed', 'expired')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "extraction_method IN ('explicit', 'deterministic', 'llm')",
+            name="extraction_method_valid",
+        ),
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="confidence_range"),
+        CheckConstraint("importance >= 0 AND importance <= 1", name="importance_range"),
+        CheckConstraint("version >= 1", name="version_positive"),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -250,6 +291,36 @@ class Memory(Base):
         default="note",
         server_default=text("'note'"),
     )
+    category: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="semantic",
+        server_default=text("'semantic'"),
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="active",
+        server_default=text("'active'"),
+    )
+    confidence: Mapped[float] = mapped_column(
+        Double, nullable=False, default=1.0, server_default=text("1.0")
+    )
+    importance: Mapped[float] = mapped_column(
+        Double, nullable=False, default=0.5, server_default=text("0.5")
+    )
+    extraction_method: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="explicit",
+        server_default=text("'explicit'"),
+    )
+    user_confirmed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
     source_agent_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("agents.id", ondelete="SET NULL"),
@@ -260,9 +331,28 @@ class Memory(Base):
         ForeignKey("events.id", ondelete="SET NULL"),
         nullable=True,
     )
-    # Embeddings are optional in Phase 1; pgvector is ready for Phase 2.
+    source_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # Embeddings are optional; pgvector remains vector(1536) in Phase 2.
     embedding: Mapped[list[float] | None] = mapped_column(
         Vector(EMBEDDING_DIMENSION), nullable=True
+    )
+    embedding_provider: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    deletion_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    search_vector: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        Computed(MEMORY_SEARCH_EXPRESSION, persisted=True),
+        nullable=True,
     )
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
@@ -270,7 +360,13 @@ class Memory(Base):
     project: Mapped[Project] = relationship(back_populates="memories")
     source_agent: Mapped[Agent | None] = relationship()
     source_event: Mapped[Event | None] = relationship()
+    source_session: Mapped[Session | None] = relationship(foreign_keys=[source_session_id])
     versions: Mapped[list[MemoryVersion]] = relationship(
+        back_populates="memory",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    evidence: Mapped[list[MemoryEvidence]] = relationship(
         back_populates="memory",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -300,6 +396,20 @@ class MemoryVersion(Base):
     __tablename__ = "memory_versions"
     __table_args__ = (
         UniqueConstraint("memory_id", "version", name="uq_memory_versions_memory_version"),
+        CheckConstraint(
+            "category IN ('working', 'semantic', 'episodic')", name="category_valid"
+        ),
+        CheckConstraint(
+            "status IN ('candidate', 'active', 'superseded', 'disputed', 'expired')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "extraction_method IN ('explicit', 'deterministic', 'llm')",
+            name="extraction_method_valid",
+        ),
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="confidence_range"),
+        CheckConstraint("importance >= 0 AND importance <= 1", name="importance_range"),
+        CheckConstraint("version >= 1", name="version_positive"),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -312,6 +422,24 @@ class MemoryVersion(Base):
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     memory_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    category: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="semantic", server_default=text("'semantic'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="active", server_default=text("'active'")
+    )
+    confidence: Mapped[float] = mapped_column(
+        Double, nullable=False, default=1.0, server_default=text("1.0")
+    )
+    importance: Mapped[float] = mapped_column(
+        Double, nullable=False, default=0.5, server_default=text("0.5")
+    )
+    extraction_method: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="explicit", server_default=text("'explicit'")
+    )
+    user_confirmed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
     source_agent_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("agents.id", ondelete="SET NULL"),
@@ -322,11 +450,17 @@ class MemoryVersion(Base):
         ForeignKey("events.id", ondelete="SET NULL"),
         nullable=True,
     )
+    source_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = _created_at()
 
     memory: Mapped[Memory] = relationship(back_populates="versions")
     source_agent: Mapped[Agent | None] = relationship()
     source_event: Mapped[Event | None] = relationship()
+    source_session: Mapped[Session | None] = relationship(foreign_keys=[source_session_id])
 
 
 class MemoryRelation(Base):
@@ -367,3 +501,103 @@ class MemoryRelation(Base):
     to_memory: Mapped[Memory] = relationship(
         foreign_keys=[to_memory_id], back_populates="relations_to"
     )
+
+
+class MemoryEvidence(Base):
+    """Provenance/evidence link between a memory and one source event/activity."""
+
+    __tablename__ = "memory_evidence"
+    __table_args__ = (
+        Index("ix_memory_evidence_memory_id", "memory_id"),
+        Index("ix_memory_evidence_project_id", "project_id"),
+        Index("ix_memory_evidence_event_id", "event_id"),
+        UniqueConstraint(
+            "memory_id",
+            "event_id",
+            "evidence_type",
+            name="uq_memory_evidence_memory_event_type",
+            postgresql_nulls_not_distinct=True,
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    memory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("memories.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    event_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source_agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    evidence_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    quote: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    created_at: Mapped[datetime] = _created_at()
+
+    memory: Mapped[Memory] = relationship(back_populates="evidence")
+    event: Mapped[Event | None] = relationship()
+    source_agent: Mapped[Agent | None] = relationship()
+    source_session: Mapped[Session | None] = relationship(foreign_keys=[source_session_id])
+
+
+class MemoryLifecycleTransition(Base):
+    """Append-only audit trail for creation, lifecycle, deletion and purge actions."""
+
+    __tablename__ = "memory_lifecycle_transitions"
+    __table_args__ = (
+        Index("ix_memory_lifecycle_transitions_memory_created", "memory_id", "created_at"),
+        Index("ix_memory_lifecycle_transitions_project_created", "project_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    memory_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("memories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    action: Mapped[str] = mapped_column(String(50), nullable=False)
+    from_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    to_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    actor: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    memory_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    memory_title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    transition_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    created_at: Mapped[datetime] = _created_at()
+
+    memory: Mapped[Memory | None] = relationship()

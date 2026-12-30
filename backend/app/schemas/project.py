@@ -34,5 +34,6 @@ class ProjectRead(ORMBaseModel):
     name: str
     root_path: str | None
     description: str | None
+    memory_revision: int = 0
     created_at: datetime
     updated_at: datetime

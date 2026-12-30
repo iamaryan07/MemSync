@@ -606,3 +606,99 @@ async def test_concurrent_memory_updates_create_sequential_versions(db_engine) -
                     delete(Project).where(Project.id == project_id)
                 )
                 await cleanup_session.commit()
+
+
+async def test_phase2_memory_metadata_classification_and_versions(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Phase2Metadata")
+    claude_session = await session_service.create_session(
+        db_session, SessionCreate(project_id=project.id, agent="claude")
+    )
+    event, created = await event_service.record_event(
+        db_session,
+        EventCreate(
+            event_id="evt_phase2_metadata_1",
+            project_id=project.id,
+            session_id=claude_session.id,
+            agent="claude",
+            event_type=EventType.TASK_COMPLETED,
+            payload={"task": "Implement metadata"},
+            timestamp=datetime(2026, 12, 30, 10, 0, tzinfo=timezone.utc),
+        ),
+    )
+    assert created is True
+
+    task = await _create_memory(
+        db_session,
+        project,
+        title="Implement auth",
+        content="Working on auth",
+        memory_type=MemoryType.TASK,
+        source_event_id=event.id,
+    )
+    assert task.category == "working"
+    assert task.status == "active"
+    assert task.extraction_method == "explicit"
+    assert task.user_confirmed is True
+    assert task.confidence == 1.0
+    assert task.importance == 0.5
+    assert task.version == 1
+    assert task.source_session_id == claude_session.id
+
+    serialized = MemoryRead.model_validate(task)
+    assert serialized.category.value == "working"
+    assert serialized.status.value == "active"
+    assert serialized.extraction_method.value == "explicit"
+    assert serialized.user_confirmed is True
+    assert serialized.version == 1
+    assert serialized.source_session_id == claude_session.id
+
+    task_versions = await _versions(db_session, task.id)
+    assert len(task_versions) == 1
+    assert task_versions[0].category == "working"
+    assert task_versions[0].status == "active"
+    assert task_versions[0].extraction_method == "explicit"
+    assert task_versions[0].user_confirmed is True
+    assert task_versions[0].confidence == 1.0
+    assert task_versions[0].importance == 0.5
+    assert task_versions[0].source_session_id == claude_session.id
+
+    bugfix = await _create_memory(
+        db_session, project, memory_type=MemoryType.BUGFIX, title="Fix", content="Fix bug"
+    )
+    decision = await _create_memory(
+        db_session,
+        project,
+        memory_type=MemoryType.DECISION,
+        title="Decision",
+        content="Use PostgreSQL",
+    )
+    architecture = await _create_memory(
+        db_session,
+        project,
+        memory_type=MemoryType.ARCHITECTURE,
+        title="Architecture",
+        content="FastAPI backend",
+    )
+    assert bugfix.category == "episodic"
+    assert decision.category == "semantic"
+    assert architecture.category == "semantic"
+
+    updated = await memory_service.update_memory(
+        db_session,
+        task.id,
+        MemoryUpdate(title="Fix auth", memory_type=MemoryType.BUGFIX),
+    )
+    assert updated.version == 2
+    assert updated.category == "episodic"
+    assert updated.status == "active"
+    assert updated.extraction_method == "explicit"
+    assert updated.user_confirmed is True
+    assert updated.source_session_id == claude_session.id
+
+    task_versions = await _versions(db_session, task.id)
+    assert [version.version for version in task_versions] == [1, 2]
+    assert [version.category for version in task_versions] == ["working", "episodic"]
+    assert all(version.source_session_id == claude_session.id for version in task_versions)
+    assert all(version.extraction_method == "explicit" for version in task_versions)
