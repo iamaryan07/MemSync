@@ -126,6 +126,13 @@ class Settings(BaseSettings):
     episodic_memory_expiration_days: int = Field(
         default=180, validation_alias="MEMSYNC_EPISODIC_MEMORY_EXPIRATION_DAYS"
     )
+    semantic_memory_expiration_days: int = Field(
+        default=0, validation_alias="MEMSYNC_SEMANTIC_MEMORY_EXPIRATION_DAYS"
+    )
+    memory_expiration_protect_importance: float = Field(
+        default=0.8,
+        validation_alias="MEMSYNC_MEMORY_EXPIRATION_PROTECT_IMPORTANCE",
+    )
     deleted_memory_retention_days: int = Field(
         default=30, validation_alias="MEMSYNC_DELETED_MEMORY_RETENTION_DAYS"
     )

@@ -24,6 +24,8 @@ _CONFIG_ENV_VARS = (
     "MEMSYNC_AUTO_ACTIVATE_MIN_CONFIDENCE",
     "MEMSYNC_WORKING_MEMORY_EXPIRATION_HOURS",
     "MEMSYNC_EPISODIC_MEMORY_EXPIRATION_DAYS",
+    "MEMSYNC_SEMANTIC_MEMORY_EXPIRATION_DAYS",
+    "MEMSYNC_MEMORY_EXPIRATION_PROTECT_IMPORTANCE",
     "MEMSYNC_DELETED_MEMORY_RETENTION_DAYS",
     "MEMSYNC_PROCESSING_JOB_MAX_ATTEMPTS",
     "MEMSYNC_PROCESSING_JOB_LEASE_SECONDS",
@@ -199,6 +201,8 @@ def test_phase2_defaults_are_safe_and_overridable(
     assert defaults.auto_activate_min_confidence == 0.9
     assert defaults.working_memory_expiration_hours == 168
     assert defaults.episodic_memory_expiration_days == 180
+    assert defaults.semantic_memory_expiration_days == 0
+    assert defaults.memory_expiration_protect_importance == pytest.approx(0.8)
     assert defaults.deleted_memory_retention_days == 30
     assert defaults.processing_job_max_attempts == 3
     assert defaults.llm_provider == "disabled"
@@ -217,6 +221,8 @@ def test_phase2_defaults_are_safe_and_overridable(
     monkeypatch.setenv("MEMSYNC_LLM_MODEL", "qwen2.5-coder")
     monkeypatch.setenv("MEMSYNC_EMBEDDING_PROVIDER", "ollama")
     monkeypatch.setenv("MEMSYNC_EMBEDDING_MODEL", "nomic-embed-text")
+    monkeypatch.setenv("MEMSYNC_SEMANTIC_MEMORY_EXPIRATION_DAYS", "45")
+    monkeypatch.setenv("MEMSYNC_MEMORY_EXPIRATION_PROTECT_IMPORTANCE", "0.65")
     monkeypatch.setenv("MEMSYNC_CONTEXT_TOKEN_BUDGET", "1500")
 
     overridden = Settings(_env_file=None)
@@ -225,4 +231,6 @@ def test_phase2_defaults_are_safe_and_overridable(
     assert overridden.llm_model == "qwen2.5-coder"
     assert overridden.embedding_provider == "ollama"
     assert overridden.embedding_model == "nomic-embed-text"
+    assert overridden.semantic_memory_expiration_days == 45
+    assert overridden.memory_expiration_protect_importance == pytest.approx(0.65)
     assert overridden.context_token_budget == 1500

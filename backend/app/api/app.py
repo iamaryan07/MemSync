@@ -9,7 +9,7 @@ from fastapi import FastAPI
 
 from app import __version__
 from app.api.errors import register_exception_handlers
-from app.api.routes import events, health, memories, projects, sessions
+from app.api.routes import admin, events, health, memories, projects, sessions
 from app.database.connection import dispose_engine
 
 API_PREFIX = "/api/v1"
@@ -39,6 +39,7 @@ def create_app() -> FastAPI:
         sessions.router,
         events.router,
         memories.router,
+        admin.router,
     ):
         application.include_router(router, prefix=API_PREFIX)
     return application

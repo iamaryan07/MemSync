@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Body, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.connection import get_db_session
@@ -12,7 +12,9 @@ from app.database.models import Memory, MemoryLifecycleTransition, MemoryVersion
 from app.schemas.context import ProjectContext
 from app.schemas.memory import (
     MemoryCreate,
+    MemoryDeleteRequest,
     MemoryRead,
+    MemoryStatus,
     MemoryTransitionCreate,
     MemoryTransitionRead,
     MemoryTransitionResult,
@@ -58,7 +60,9 @@ async def list_memory_transitions(
     memory_id: uuid.UUID,
     db: AsyncSession = Depends(get_db_session),
 ) -> list[MemoryLifecycleTransition]:
-    return await lifecycle_service.list_transitions(db, memory_id)
+    return await lifecycle_service.list_transitions(
+        db, memory_id, include_deleted=False
+    )
 
 
 @router.post(
@@ -95,15 +99,42 @@ async def list_memory_versions(
     memory_id: uuid.UUID,
     db: AsyncSession = Depends(get_db_session),
 ) -> list[MemoryVersion]:
-    return await lifecycle_service.list_versions(db, memory_id)
+    return await lifecycle_service.list_versions(
+        db, memory_id, include_deleted=False
+    )
 
 
 @router.delete("/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_memory(
     memory_id: uuid.UUID,
+    payload: MemoryDeleteRequest | None = Body(default=None),
+    actor: str | None = Query(default=None, max_length=100),
+    reason: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await memory_service.delete_memory(db, memory_id)
+    fields_set = payload.model_fields_set if payload is not None else set()
+    effective_actor = (
+        payload.actor
+        if payload is not None and "actor" in fields_set
+        else (actor or "user")
+    )
+    effective_reason = (
+        payload.reason
+        if payload is not None and "reason" in fields_set
+        else reason
+    )
+    effective_retention = (
+        payload.retention_days
+        if payload is not None and "retention_days" in fields_set
+        else None
+    )
+    await memory_service.delete_memory(
+        db,
+        memory_id,
+        actor=effective_actor,
+        reason=effective_reason,
+        retention_days=effective_retention,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -112,6 +143,7 @@ async def search_memory(
     project_id: uuid.UUID,
     q: str = Query(min_length=1, description="Case-insensitive search terms"),
     memory_type: MemoryType | None = None,
+    status: MemoryStatus | None = None,
     limit: int = Query(
         default=memory_service.DEFAULT_SEARCH_LIMIT,
         ge=1,
@@ -120,7 +152,12 @@ async def search_memory(
     db: AsyncSession = Depends(get_db_session),
 ) -> list[Memory]:
     return await memory_service.search_memory(
-        db, project_id, q, memory_type=memory_type, limit=limit
+        db,
+        project_id,
+        q,
+        memory_type=memory_type,
+        statuses=[status] if status is not None else None,
+        limit=limit,
     )
 
 
@@ -138,6 +175,7 @@ async def get_project_context(
         le=memory_service.MAX_CONTEXT_EVENTS,
     ),
     memory_type: MemoryType | None = None,
+    status: MemoryStatus | None = None,
     db: AsyncSession = Depends(get_db_session),
 ) -> ProjectContext:
     return await memory_service.get_project_context(
@@ -146,4 +184,5 @@ async def get_project_context(
         memory_limit=memory_limit,
         event_limit=event_limit,
         memory_type=memory_type,
+        statuses=[status] if status is not None else None,
     )

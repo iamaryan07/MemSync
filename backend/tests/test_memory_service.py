@@ -277,7 +277,7 @@ async def test_update_memory_creates_versions_and_redacts(
         )
 
 
-async def test_delete_memory_cascades_versions_and_relations(
+async def test_delete_memory_soft_deletes_and_preserves_versions_and_relations(
     db_session: AsyncSession,
 ) -> None:
     project = await _create_project(db_session, "DeleteMemory")
@@ -299,14 +299,24 @@ async def test_delete_memory_cascades_versions_and_relations(
     with pytest.raises(NotFoundError, match="Memory"):
         await memory_service.get_memory(db_session, memory_a_id)
 
-    assert await _versions(db_session, memory_a_id) == []
+    retained = await memory_service.get_memory(
+        db_session, memory_a_id, include_deleted=True
+    )
+    assert retained.deleted_at is not None
+    assert retained.deleted_by == "user"
+    assert retained.purge_after is not None
+    assert retained.status == "active"
+    assert retained.version == 1
+    assert len(await _versions(db_session, memory_a_id)) == 1
     remaining_relations = await db_session.scalar(
         select(func.count()).select_from(MemoryRelation)
     )
-    assert remaining_relations == 0
+    assert remaining_relations == 1
     assert (await memory_service.get_memory(db_session, memory_b_id)).title == "B"
     assert len(await _versions(db_session, memory_b_id)) == 1
 
+    with pytest.raises(NotFoundError, match="Memory"):
+        await memory_service.delete_memory(db_session, memory_a_id)
     with pytest.raises(NotFoundError, match="Memory"):
         await memory_service.delete_memory(db_session, uuid.uuid4())
 

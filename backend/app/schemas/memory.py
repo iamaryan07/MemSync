@@ -228,3 +228,77 @@ class MemoryTransitionResult(ORMBaseModel):
 
     memory: MemoryRead
     transition: MemoryTransitionRead
+
+
+class MemoryDeleteRequest(BaseModel):
+    """Optional metadata for a user-initiated memory deletion."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    actor: str = Field(default="user", min_length=1, max_length=100)
+    reason: str | None = None
+    retention_days: int | None = Field(default=None, ge=0)
+
+
+class RetainedMemoryRead(MemoryRead):
+    """Administrative view of a retained user-deleted memory."""
+
+    purge_eligible: bool = False
+
+
+class MemoryPurgeRequest(BaseModel):
+    """Optional administrative metadata for purging one eligible memory."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    actor: str = Field(default="admin", min_length=1, max_length=100)
+    reason: str | None = None
+
+
+class MemoryPurgeResponse(ORMBaseModel):
+    """Result of permanently purging one eligible memory."""
+
+    memory_id: uuid.UUID
+    purged: bool = True
+    audit: MemoryTransitionRead
+
+
+class ProjectPurgeRequest(BaseModel):
+    """Optional administrative metadata for a project purge sweep."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    actor: str = Field(default="admin", min_length=1, max_length=100)
+    reason: str | None = None
+    limit: int = Field(default=1000, ge=1, le=10000)
+
+
+class ProjectPurgeResponse(ORMBaseModel):
+    """Summary of a project-scoped purge sweep."""
+
+    project_id: uuid.UUID
+    purged_count: int
+    purged_memory_ids: list[uuid.UUID]
+    cutoff: datetime
+
+
+class ProjectExpirationRequest(BaseModel):
+    """Optional controls for a policy-driven expiration sweep."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    now: datetime | None = None
+    actor: str = Field(default="expiration_policy", min_length=1, max_length=100)
+    reason: str | None = None
+    limit: int = Field(default=1000, ge=1, le=10000)
+    dry_run: bool = False
+
+
+class ProjectExpirationResponse(ORMBaseModel):
+    """Summary of an expiration policy run."""
+
+    project_id: uuid.UUID
+    expired_count: int
+    expired_memory_ids: list[uuid.UUID]
+    evaluated_at: datetime
+    dry_run: bool = False

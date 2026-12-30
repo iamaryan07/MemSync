@@ -129,10 +129,12 @@ creation, effective updates, transitions and deletion increment
 ### Compatibility notes
 
 - No existing migration was modified and no new migration is needed.
-- Existing Phase 1 `DELETE` still physically removes the memory and cascades
-  its versions/relations while preserving the append-only transition audit row
-  via `ON DELETE SET NULL`. Distinct user-deletion retention and administrative
-  purge semantics are implemented in Milestone 4.
+- At this checkpoint, existing Phase 1 `DELETE` still physically removed the
+  memory and cascaded its versions/relations while preserving the append-only
+  transition audit row via `ON DELETE SET NULL`. Milestone 4 supersedes that
+  behavior with soft user deletion (separate deletion/retention metadata and
+  preserved versions/relations) and explicit administrative purge. The HTTP
+  `DELETE → 204` contract remains unchanged.
 - Existing search/context behavior remains deterministic and unchanged in this
   milestone; status-based retrieval filtering is implemented with the retrieval
   milestones.

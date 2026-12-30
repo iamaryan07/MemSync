@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
+from datetime import datetime
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -129,13 +131,25 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
     return stored
 
 
-async def get_memory(session: AsyncSession, memory_id: uuid.UUID) -> Memory:
-    """Return a memory with its source agent loaded, or raise NotFoundError."""
-    memory = await session.scalar(
+async def get_memory(
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    *,
+    include_deleted: bool = False,
+) -> Memory:
+    """Return a memory with its source agent loaded, or raise NotFoundError.
+
+    Soft-deleted memories are hidden from ordinary reads. Administrative
+    retention inspection can explicitly pass ``include_deleted=True``.
+    """
+    statement = (
         _memory_query()
         .where(Memory.id == memory_id)
         .execution_options(populate_existing=True)
     )
+    if not include_deleted:
+        statement = statement.where(Memory.deleted_at.is_(None))
+    memory = await session.scalar(statement)
     if memory is None:
         raise NotFoundError(f"Memory {memory_id} not found.")
     return memory
@@ -224,20 +238,44 @@ async def update_memory(
     return stored
 
 
-async def delete_memory(session: AsyncSession, memory_id: uuid.UUID) -> None:
-    """Delete a memory and (via DB cascade) its versions and relations."""
-    memory = await session.get(Memory, memory_id)
-    if memory is None:
-        raise NotFoundError(f"Memory {memory_id} not found.")
-    project_id = memory.project_id
-    try:
-        await session.delete(memory)
-        await lifecycle_service.increment_project_revision(session, project_id)
-        await session.commit()
-    except Exception:
-        await session.rollback()
-        raise
-    logger.info("Deleted memory %s", memory_id)
+async def delete_memory(
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    *,
+    actor: str = "user",
+    reason: str | None = None,
+    now: datetime | None = None,
+    retention_days: int | None = None,
+) -> None:
+    """User-delete a memory with retention metadata; never hard-delete here.
+
+    The existing API contract (``DELETE → 204``) is preserved. The memory is
+    immediately hidden from ordinary retrieval while its row, versions,
+    evidence, relations and deletion audit remain retained until an explicit
+    administrative purge after ``purge_after``.
+    """
+    await lifecycle_service.delete_user_memory(
+        session,
+        memory_id,
+        actor=actor,
+        reason=reason,
+        now=now,
+        retention_days=retention_days,
+    )
+    logger.info("User-deleted memory %s", memory_id)
+
+
+def _resolve_status_filter(
+    statuses: Sequence[MemoryStatus | str] | None,
+) -> list[str]:
+    if statuses is None:
+        return [MemoryStatus.ACTIVE.value]
+    if isinstance(statuses, (str, MemoryStatus)):
+        statuses = [statuses]
+    resolved = [lifecycle_service.coerce_status(status).value for status in statuses]
+    if not resolved:
+        raise InvalidDataError("statuses must contain at least one memory status.")
+    return resolved
 
 
 async def search_memory(
@@ -247,22 +285,31 @@ async def search_memory(
     *,
     memory_type: MemoryType | str | None = None,
     limit: int = DEFAULT_SEARCH_LIMIT,
+    statuses: Sequence[MemoryStatus | str] | None = None,
 ) -> list[Memory]:
     """Deterministic, project-scoped case-insensitive substring search.
 
     Every whitespace-separated term must match the title or content. LIKE
     wildcards in the query are matched literally. Results are newest-updated
-    first. Embeddings/semantic search are intentionally not used in Phase 1.
+    first. Active, non-deleted memories are returned by default; explicit
+    ``statuses`` enable specialized lifecycle retrieval, while user-deleted
+    memories are always excluded from ordinary retrieval. Embeddings/semantic
+    search are intentionally not used yet.
     """
     if limit < 1 or limit > MAX_SEARCH_LIMIT:
         raise InvalidDataError(f"limit must be between 1 and {MAX_SEARCH_LIMIT}.")
     cleaned = (query or "").strip()
     if not cleaned:
         raise InvalidDataError("query must not be empty.")
+    status_values = _resolve_status_filter(statuses)
 
     await get_project(session, project_id)
 
-    statement = _memory_query().where(Memory.project_id == project_id)
+    statement = _memory_query().where(
+        Memory.project_id == project_id,
+        Memory.deleted_at.is_(None),
+        Memory.status.in_(status_values),
+    )
     if memory_type is not None:
         statement = statement.where(Memory.memory_type == _resolve_memory_type(memory_type))
 
@@ -289,11 +336,13 @@ async def get_project_context(
     memory_limit: int = DEFAULT_CONTEXT_MEMORIES,
     event_limit: int = DEFAULT_CONTEXT_EVENTS,
     memory_type: MemoryType | str | None = None,
+    statuses: Sequence[MemoryStatus | str] | None = None,
 ) -> ProjectContext:
     """Return bounded, strictly project-scoped context for an agent.
 
-    Includes project metadata, memories (optionally filtered by type), recent
-    events and project-scoped totals. Never includes another project's data.
+    Includes project metadata, active non-deleted memories (optionally filtered
+    by type or explicit lifecycle statuses), recent events and project-scoped
+    totals. Never includes another project's data or user-deleted memories.
     """
     if memory_limit < 1 or memory_limit > MAX_CONTEXT_MEMORIES:
         raise InvalidDataError(
@@ -303,10 +352,15 @@ async def get_project_context(
         raise InvalidDataError(
             f"event_limit must be between 0 and {MAX_CONTEXT_EVENTS}."
         )
+    status_values = _resolve_status_filter(statuses)
 
     project = await get_project(session, project_id)
 
-    memory_statement = _memory_query().where(Memory.project_id == project_id)
+    memory_statement = _memory_query().where(
+        Memory.project_id == project_id,
+        Memory.deleted_at.is_(None),
+        Memory.status.in_(status_values),
+    )
     if memory_type is not None:
         memory_statement = memory_statement.where(
             Memory.memory_type == _resolve_memory_type(memory_type)
@@ -323,7 +377,13 @@ async def get_project_context(
     )
 
     total_memories = await session.scalar(
-        select(func.count()).select_from(Memory).where(Memory.project_id == project_id)
+        select(func.count())
+        .select_from(Memory)
+        .where(
+            Memory.project_id == project_id,
+            Memory.deleted_at.is_(None),
+            Memory.status.in_(status_values),
+        )
     )
     total_events = await session.scalar(
         select(func.count()).select_from(Event).where(Event.project_id == project_id)
