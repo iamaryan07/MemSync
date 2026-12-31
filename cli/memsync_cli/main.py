@@ -5,7 +5,11 @@ Commands:
     memsync db setup | status
     memsync connect claude | codex
     memsync project init | list
-    memsync jobs process
+    memsync jobs status | process
+    memsync memory stats | list | show | delete | deleted | expire | purge
+    memsync conflicts list | show | detect | resolve
+    memsync consolidate candidates | merge | run
+    memsync context show
     memsync status
     memsync doctor
 """
@@ -13,9 +17,8 @@ Commands:
 from __future__ import annotations
 
 import os
-import subprocess
 from pathlib import Path
-from typing import NoReturn, Optional
+from typing import Optional
 
 import click
 import typer
@@ -34,9 +37,12 @@ from app.integrations.mcp_config import (
     resolve_mcp_launch,
     verify_launch,
 )
+from app.schemas.processing_job import ProcessingJobStatus
 from app.schemas.project import ProjectCreate
-from app.services import extraction_service, project_service
+from app.services import diagnostics_service, management_service, project_service
 from memsync_cli import __version__
+from memsync_cli.admin import register_admin_commands
+from memsync_cli.common import fail, load_settings, resolve_project_root
 from memsync_cli.database import (
     DatabaseStatus,
     check_database_status,
@@ -77,46 +83,20 @@ project_app = typer.Typer(
 )
 app.add_typer(db_app, name="db")
 app.add_typer(connect_app, name="connect")
-jobs_app = typer.Typer(
-    name="jobs",
-    help="Run queued background processing.",
-    no_args_is_help=True,
-)
 app.add_typer(project_app, name="project")
-app.add_typer(jobs_app, name="jobs")
+register_admin_commands(app)
 
 
-def _fail(message: str, code: int = 1) -> NoReturn:
-    typer.secho(f"Error: {message}", fg=typer.colors.RED, err=True)
-    raise typer.Exit(code=code)
-
-
-def resolve_project_root(path: Path) -> Path:
-    """Resolve a project directory to its Git repository root when possible."""
+@app.callback()
+def _check_configuration(context: typer.Context) -> None:
+    """MemSync - One memory. Every AI coding agent."""
+    # ``doctor`` reports configuration problems itself.
+    if context.invoked_subcommand in ("doctor", "version"):
+        return
     try:
-        resolved = path.expanduser().resolve()
-    except OSError as exc:
-        raise LocalConfigError(f"Could not resolve path {path}: {exc}") from exc
-    if not resolved.exists():
-        raise LocalConfigError(f"Path does not exist: {resolved}")
-    if not resolved.is_dir():
-        raise LocalConfigError(f"Path is not a directory: {resolved}")
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return resolved
-    if result.returncode == 0 and result.stdout.strip():
-        try:
-            return Path(result.stdout.strip()).resolve()
-        except OSError:  # pragma: no cover - defensive
-            return resolved
-    return resolved
+        load_settings()
+    except MemSyncError as exc:
+        fail(str(exc))
 
 
 def _echo_database_status(status: DatabaseStatus) -> None:
@@ -208,7 +188,7 @@ def init() -> None:
             settings = get_settings()
         config_path, config_created, _config = initialize_local_config(settings)
     except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
+        fail(str(exc))
 
     typer.echo(
         f"{'Created' if env_created else 'Using existing'} environment file: {env_path}"
@@ -259,7 +239,7 @@ def db_setup() -> None:
     try:
         status = run_db_setup(get_settings())
     except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
+        fail(str(exc))
 
     typer.secho("Database is ready.", fg=typer.colors.GREEN)
     typer.echo(f"  Target: {status.url}")
@@ -273,7 +253,7 @@ def db_status() -> None:
     try:
         status = check_database_status(get_settings())
     except MemSyncError as exc:
-        _fail(str(exc))
+        fail(str(exc))
     _echo_database_status(status)
     raise typer.Exit(0 if status.ready else 1)
 
@@ -285,7 +265,7 @@ def connect_claude_command() -> None:
         state = connect_claude()
         hook_state = connect_claude_hooks()
     except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
+        fail(str(exc))
 
     typer.secho("Claude Code MCP configuration written and verified.", fg=typer.colors.GREEN)
     typer.echo(f"  Config: {state.config_path}")
@@ -315,7 +295,7 @@ def connect_codex_command() -> None:
         state = connect_codex()
         hook_state = connect_codex_hooks()
     except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
+        fail(str(exc))
 
     typer.secho("Codex MCP configuration written and verified.", fg=typer.colors.GREEN)
     typer.echo(f"  Config: {state.config_path}")
@@ -376,7 +356,7 @@ def project_init(
 
         project_id, stored_name, stored_root, created = run_with_db(_init, get_settings())
     except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
+        fail(str(exc))
 
     if created:
         typer.secho(f"Registered project '{stored_name}'.", fg=typer.colors.GREEN)
@@ -396,7 +376,7 @@ def project_list() -> None:
     try:
         projects = run_with_db(get_projects, get_settings())
     except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
+        fail(str(exc))
 
     if not projects:
         typer.echo("No projects registered. Run `memsync project init` in a repository.")
@@ -408,54 +388,10 @@ def project_list() -> None:
         )
 
 
-@jobs_app.command("process")
-def jobs_process(
-    limit: int = typer.Option(
-        20,
-        "--limit",
-        min=1,
-        max=extraction_service.MAX_PENDING_JOB_LIMIT,
-        help="Maximum jobs of each kind to process.",
-    ),
-) -> None:
-    """Process queued extraction jobs, including optional LLM extraction."""
-    settings = get_settings()
-
-    async def _process(session: AsyncSession):
-        deterministic = await extraction_service.process_pending_jobs(
-            session, "cli-worker", limit=limit, settings=settings
-        )
-        llm = None
-        # Without a provider, queued LLM jobs are left pending.
-        if extraction_service.should_enqueue_llm_extraction(settings):
-            llm = await extraction_service.process_pending_llm_jobs(
-                session, "cli-worker", limit=limit, settings=settings
-            )
-        return deterministic, llm
-
-    try:
-        deterministic, llm = run_with_db(_process, settings)
-    except (MemSyncError, OSError) as exc:
-        _fail(str(exc))
-
-    for label, result in (("Extraction", deterministic), ("LLM extraction", llm)):
-        if result is None:
-            typer.echo(f"{label}: no provider configured.")
-            continue
-        typer.echo(
-            f"{label}: {result.completed_count} completed, "
-            f"{result.failed_count} failed, {result.created_count} memories created."
-        )
-
-
 @app.command()
 def status() -> None:
     """Show MemSync configuration, database, project and integration status."""
-    try:
-        settings = get_settings()
-    except MemSyncError as exc:
-        _fail(str(exc))
-
+    settings = load_settings()
     typer.echo("MemSync status")
     config, problem = read_local_config(settings)
     if problem is not None:
@@ -469,6 +405,9 @@ def status() -> None:
 
     db_status = check_database_status(settings)
     _echo_database_status(db_status)
+    for check in diagnostics_service.check_providers(settings):
+        state = "" if check.level == "OK" else f"[{check.level}] "
+        typer.echo(f"{check.label}: {state}{check.detail}")
 
     if db_status.ready:
         root_path: str | None = None
@@ -524,7 +463,7 @@ def doctor() -> None:
         typer.secho(f"[{level}] {label}: {detail}", fg=color)
 
     try:
-        settings = get_settings()
+        settings = load_settings()
     except MemSyncError as exc:
         report("FAIL", "Configuration", str(exc))
         raise typer.Exit(1)
@@ -579,6 +518,29 @@ def doctor() -> None:
             if db_status.guidance:
                 detail += f"; {db_status.guidance}"
             report("FAIL", "Database connection", detail)
+
+    # Providers, policies and processing -----------------------------------
+    checks = [
+        *diagnostics_service.check_providers(settings),
+        diagnostics_service.check_policies(settings),
+    ]
+    for check in checks:
+        report(check.level, check.label, check.detail)
+    if db_status.ready:
+        try:
+            jobs = run_with_db(management_service.get_job_totals, settings)
+        except MemSyncError as exc:
+            report("FAIL", "Processing jobs", str(exc))
+        else:
+            detail = ", ".join(f"{state.value}={total}" for state, total in jobs.items())
+            if jobs[ProcessingJobStatus.FAILED]:
+                report(
+                    "WARN",
+                    "Processing jobs",
+                    f"{detail}; inspect with `memsync jobs status --status failed`",
+                )
+            else:
+                report("OK", "Processing jobs", detail)
 
     # MCP server entry point ---------------------------------------------
     launch = resolve_mcp_launch()
@@ -680,7 +642,10 @@ def doctor() -> None:
 
 def main() -> None:
     """Console script entry point."""
-    setup_logging()
+    try:
+        setup_logging()
+    except ValueError:  # invalid settings are reported by the command itself
+        pass
     try:
         app()
     except (click.exceptions.Exit, click.exceptions.Abort, click.ClickException):
@@ -689,9 +654,8 @@ def main() -> None:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise SystemExit(1) from exc
     except Exception as exc:  # noqa: BLE001 - graceful CLI failure
-        logger.error(
-            "Unexpected CLI error (%s)", exc.__class__.__name__, exc_info=True
-        )
+        logger.error("Unexpected CLI error (%s)", exc.__class__.__name__)
+        logger.debug("Unexpected CLI error details", exc_info=True)
         typer.secho(
             "Error: unexpected failure "
             f"({exc.__class__.__name__}). Run `memsync doctor` for diagnostics.",

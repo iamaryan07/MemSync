@@ -14,6 +14,7 @@ from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -113,6 +114,14 @@ def _head_revision(config: AlembicConfig) -> str | None:
     return ",".join(heads)
 
 
+def _is_known_revision(config: AlembicConfig, revision: str) -> bool:
+    try:
+        ScriptDirectory.from_config(config).get_revision(revision)
+    except CommandError:
+        return False
+    return True
+
+
 async def _connect_and_read_revision(database_url: str) -> str | None:
     engine = create_database_engine(database_url, pool_size=1, max_overflow=0)
     try:
@@ -188,6 +197,15 @@ def check_database_status(settings: Settings | None = None) -> DatabaseStatus:
             ),
         )
 
+    guidance = None
+    if current != head:
+        guidance = "Run `memsync db setup` to apply pending database migrations."
+        if current is not None and not _is_known_revision(config, current):
+            guidance = (
+                "The database was migrated by a different MemSync version; "
+                "upgrade this installation."
+            )
+
     return DatabaseStatus(
         configured=True,
         url=redacted_url,
@@ -195,11 +213,7 @@ def check_database_status(settings: Settings | None = None) -> DatabaseStatus:
         current_revision=current,
         head_revision=head,
         schema_current=(current is not None and current == head),
-        guidance=(
-            None
-            if current == head
-            else "Run `memsync db setup` to apply pending database migrations."
-        ),
+        guidance=guidance,
     )
 
 

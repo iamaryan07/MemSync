@@ -194,8 +194,13 @@ HTTP and MCP, using the same services. The five original MCP tools are
 unchanged. No schema change. See
 `docs/phase2/milestone-13-api-mcp-extensions.md`.
 
-CLI administration, instruction templates and hook enhancements remain
-upcoming Phase 2 milestones.
+Milestone 14 adds CLI administration (`memsync memory | jobs | conflicts |
+consolidate | context`) over the same services, plus provider, policy, job and
+schema diagnostics. No schema change. See
+`docs/phase2/milestone-14-cli-administration.md`.
+
+Instruction templates and hook enhancements remain upcoming Phase 2
+milestones.
 
 ## Stack
 
@@ -276,9 +281,19 @@ data).
 | `memsync connect claude` | Write and verify the Claude Code user-scope MCP server entry and hook entries. |
 | `memsync connect codex` | Write and verify the Codex user-scope MCP server entry and hook entries, and print the Codex `/hooks` trust reminder. |
 | `memsync status` | Show local config, database/schema, project counts, current-directory project, and Claude/Codex integration summaries. |
-| `memsync jobs process` | Process queued extraction jobs, including optional LLM extraction (`--limit`, default 20). |
+| `memsync jobs process` | Process queued extraction jobs, including optional LLM extraction (`--limit`, default 20; `--project` to restrict). |
+| `memsync jobs status` | Job totals and recent jobs of a project (`--status`, `--limit`). |
+| `memsync memory stats` / `list` / `show ID` | Totals; all memories filtered by `--status`, `--category`, `--type`; one memory with provenance and history. |
+| `memsync memory delete ID` / `deleted` / `expire` / `purge [ID]` | Soft delete, retention status, expiration policy (`--dry-run`) and irreversible purge of eligible deletions. |
+| `memsync conflicts list` / `show ID` / `detect` / `resolve ID ACTION` | Inspect disputed memories and resolve conflicts (`supersede_older`, `supersede_newer`, `keep_both`, `dismiss`). |
+| `memsync consolidate candidates` / `merge ID ID...` / `run` | Inspect and merge compatible memories; originals are preserved. |
+| `memsync context show` | Print the assembled context (`--query`, `--token-budget`, `--max-chars`, `--sources`). |
 | `memsync doctor` | Run diagnostics for config, environment file, database connection/schema, MCP stdio handshake + required tools, agent MCP configs and agent hook commands. |
 | `memsync version` | Print the CLI version. |
+
+Project administration commands use the current directory's registered project
+unless `--project ID` is given (`jobs process` covers all projects by default).
+`memory delete` and `memory purge` ask for confirmation; `--yes` skips it.
 
 Connection commands never claim success unless verification actually succeeds:
 `connect` writes the configuration atomically (mode `0600`), starts the
@@ -1025,8 +1040,7 @@ honestly:
   must be driven explicitly (provider failures/invalid output fall back to
   deterministic processing). There is still no long-running background worker
   or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs. Automated tests use a deterministic test provider and mocked transport
-  rather than a live Ollama server. CLI administration (including context and
-  conflict inspection) is delivered by a later Phase 2 milestone. Embeddings are generated only with a
+  rather than a live Ollama server. Embeddings are generated only with a
   configured provider, only on explicit create/update or through
   `embedding_service.embed_pending_memories`, which nothing schedules yet.
   Keyword matching is English-stemmed. LLM duplicate

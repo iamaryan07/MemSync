@@ -8,13 +8,16 @@ both interfaces behave identically.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
-from app.core.exceptions import NotFoundError
-from app.database.models import Memory, ProcessingJob
+from app.core.exceptions import InvalidDataError, NotFoundError
+from app.database.models import Memory, MemoryConflict, ProcessingJob
 from app.schemas.conflict import (
     ConflictListResponse,
     ConflictRead,
@@ -25,7 +28,9 @@ from app.schemas.management import (
     MAX_DETAIL_ROWS,
     ConsolidationCandidates,
     MemoryDetail,
+    MemoryListing,
     MemoryPage,
+    MemoryStats,
     ProcessingJobSummary,
     ProcessingResult,
     ProcessingStatus,
@@ -34,10 +39,12 @@ from app.schemas.management import (
     RetentionStatus,
 )
 from app.schemas.memory import (
+    MemoryCategory,
     MemoryRead,
     MemoryStatus,
     MemoryTransitionRead,
     MemoryTransitionResult,
+    MemoryType,
     MemoryUpdate,
     MemoryVersionRead,
 )
@@ -170,6 +177,21 @@ async def transition_project_memory(
     )
 
 
+async def get_job_totals(
+    session: AsyncSession, project_id: uuid.UUID | None = None
+) -> dict[ProcessingJobStatus, int]:
+    """Totals for every job status, for one project or all of them."""
+    statement = select(ProcessingJob.status, func.count()).group_by(
+        ProcessingJob.status
+    )
+    if project_id is not None:
+        statement = statement.where(ProcessingJob.project_id == project_id)
+    rows = await session.execute(statement)
+    counts = {state: 0 for state in ProcessingJobStatus}
+    counts.update({ProcessingJobStatus(state): total for state, total in rows.all()})
+    return counts
+
+
 async def get_processing_status(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -181,13 +203,7 @@ async def get_processing_status(
         session, project_id=project_id, status=status, limit=limit
     )
     summaries = [ProcessingJobSummary.model_validate(job) for job in jobs]
-    rows = await session.execute(
-        select(ProcessingJob.status, func.count())
-        .where(ProcessingJob.project_id == project_id)
-        .group_by(ProcessingJob.status)
-    )
-    counts = {state: 0 for state in ProcessingJobStatus}
-    counts.update({ProcessingJobStatus(state): total for state, total in rows.all()})
+    counts = await get_job_totals(session, project_id)
     return ProcessingStatus(project_id=project_id, counts=counts, jobs=summaries)
 
 
@@ -268,3 +284,119 @@ async def get_retention_status(
         for memory in memories
     ]
     return RetentionStatus(project_id=project_id, count=len(records), deleted=records)
+
+
+async def list_project_memories(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    statuses: Sequence[MemoryStatus] | None = None,
+    categories: Sequence[MemoryCategory] | None = None,
+    memory_types: Sequence[MemoryType] | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> MemoryListing:
+    """Page through all live memories, newest update first.
+
+    Unlike retrieval this is unranked, defaults to every status and is not
+    bounded by the retrieval candidate limit.
+    """
+    await get_project(session, project_id)
+    if not 1 <= limit <= 100 or offset < 0:
+        raise InvalidDataError("limit must be between 1 and 100, offset non-negative.")
+    conditions = [Memory.project_id == project_id, Memory.deleted_at.is_(None)]
+    for column, values in (
+        (Memory.status, statuses),
+        (Memory.category, categories),
+        (Memory.memory_type, memory_types),
+    ):
+        if values:
+            conditions.append(column.in_([value.value for value in values]))
+    total = await session.scalar(
+        select(func.count()).select_from(Memory).where(*conditions)
+    )
+    memories = await session.scalars(
+        select(Memory)
+        .options(joinedload(Memory.source_agent))
+        .where(*conditions)
+        .order_by(Memory.updated_at.desc(), Memory.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return MemoryListing(
+        project_id=project_id,
+        total=int(total or 0),
+        limit=limit,
+        offset=offset,
+        items=[MemoryRead.model_validate(memory) for memory in memories],
+    )
+
+
+async def get_memory_stats(session: AsyncSession, project_id: uuid.UUID) -> MemoryStats:
+    project = await get_project(session, project_id)
+    await session.refresh(project, ["memory_revision"])
+    scope = Memory.project_id == project_id
+    live = Memory.deleted_at.is_(None)
+
+    async def _grouped(column: Any) -> dict[str, int]:
+        rows = await session.execute(
+            select(column, func.count())
+            .where(scope, live)
+            .group_by(column)
+            .order_by(column)
+        )
+        return {str(key): total for key, total in rows.all()}
+
+    by_status = await _grouped(Memory.status)
+    embedded = await session.execute(
+        select(Memory.embedding_provider, Memory.embedding_model, func.count())
+        .where(scope, live, Memory.embedding.is_not(None))
+        .group_by(Memory.embedding_provider, Memory.embedding_model)
+    )
+    open_conflicts = await session.scalar(
+        select(func.count())
+        .select_from(MemoryConflict)
+        .where(
+            MemoryConflict.project_id == project_id,
+            MemoryConflict.status == ConflictStatus.DISPUTED.value,
+        )
+    )
+    deleted, eligible = (
+        await session.execute(
+            select(
+                func.count(),
+                func.count().filter(Memory.purge_after <= datetime.now(timezone.utc)),
+            ).where(scope, Memory.deleted_at.is_not(None))
+        )
+    ).one()
+    return MemoryStats(
+        project_id=project_id,
+        memory_revision=project.memory_revision,
+        total=sum(by_status.values()),
+        by_status=by_status,
+        by_category=await _grouped(Memory.category),
+        by_type=await _grouped(Memory.memory_type),
+        embedded={f"{provider}/{model}": n for provider, model, n in embedded.all()},
+        open_conflicts=int(open_conflicts or 0),
+        deleted_retained=int(deleted),
+        purge_eligible=int(eligible),
+        jobs=await get_job_totals(session, project_id),
+    )
+
+
+async def purge_project_memory(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    memory_id: uuid.UUID,
+    *,
+    actor: str,
+    reason: str | None = None,
+) -> None:
+    """Purge one eligible deleted memory, only within its own project."""
+    await get_project(session, project_id)
+    memory = await memory_service.get_memory(session, memory_id, include_deleted=True)
+    if memory.project_id != project_id:
+        raise NotFoundError(f"Memory {memory_id} not found.")
+    await lifecycle_service.purge_memory(
+        session, memory_id, actor=actor, reason=reason
+    )

@@ -123,3 +123,30 @@ class RetentionStatus(BaseModel):
     project_id: uuid.UUID
     count: int
     deleted: list[RetentionRecord]
+
+
+class MemoryListing(BaseModel):
+    """One page of an administrative (unranked) memory listing."""
+
+    project_id: uuid.UUID
+    total: int
+    limit: int
+    offset: int
+    items: list[MemoryRead]
+
+
+class MemoryStats(BaseModel):
+    """Project totals. Memory counts exclude user-deleted records."""
+
+    project_id: uuid.UUID
+    memory_revision: int
+    total: int
+    by_status: dict[str, int]
+    by_category: dict[str, int]
+    by_type: dict[str, int]
+    #: Embedded memories per "provider/model".
+    embedded: dict[str, int]
+    open_conflicts: int
+    deleted_retained: int
+    purge_eligible: int
+    jobs: dict[ProcessingJobStatus, int]
