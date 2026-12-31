@@ -152,8 +152,19 @@ superseding or activating one side dismisses the conflict and restores the
 other. There is no HTTP, MCP or CLI surface for resolving conflicts yet. See
 `docs/phase2/milestone-8-deduplication-conflicts.md`.
 
-Embedding providers, hybrid retrieval, context assembly, consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
-remain upcoming Phase 2 milestones.
+Milestone 9 adds non-destructive memory consolidation in
+`consolidation_service`, without a migration. Only provably identical
+statements (or a few fixed rephrasings) with compatible type, title context and
+time period are merged, never merely similar ones. A new memory receives the
+union of the evidence and `consolidated_from` links; the originals are kept as
+`superseded`. Expected versions and row locks protect concurrent merges, and
+the project memory revision is bumped in the same transaction. It runs only
+when called; there is no HTTP, MCP or CLI surface yet. See
+`docs/phase2/milestone-9-consolidation.md`.
+
+Embedding providers, hybrid retrieval, context assembly, expanded MCP/CLI
+interfaces, instruction and hook enhancements remain upcoming Phase 2
+milestones.
 
 ## Stack
 
@@ -856,6 +867,11 @@ error redaction, stale-lease recovery, token fencing, restart persistence and
 idempotent retries against real PostgreSQL. See
 `docs/phase2/milestone-5-durable-processing.md`.
 
+`backend/tests/test_consolidation_service.py` covers consolidation grouping,
+evidence union, preserved originals, refusal of similar but distinct memories,
+stale and concurrent merges and rollback. See
+`docs/phase2/milestone-9-consolidation.md`.
+
 `backend/tests/test_extraction_service.py` covers deterministic grouping by
 project/session/activity/window, working/semantic/episodic classification,
 provider-free extraction, idempotent reprocessing and duplicate suppression,
@@ -937,13 +953,13 @@ honestly:
   or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs or LLM
   jobs. Automated tests use a deterministic test provider and mocked transport
   rather than a live Ollama server. Embedding providers, hybrid retrieval,
-  consolidation, layered context assembly and expanded
+  layered context assembly and expanded
   MCP/CLI administration (including conflict inspection/resolution) are
   delivered by later Phase 2 milestones. Search
   remains deterministic literal term matching for now, and embeddings are
   stored only if explicitly supplied and are not generated. LLM duplicate
-  suppression is exact after normalization; near-duplicates are reported, not
-  merged (consolidation is a later milestone). Contradiction rules are
+  suppression is exact after normalization; near-duplicates are reported, and
+  consolidation merges only the narrow cases described in Milestone 9. Contradiction rules are
   English-only, compare whole memory contents and miss paraphrased
   contradictions.
 - Expiration and retention sweeps are not run by a background scheduler yet;
