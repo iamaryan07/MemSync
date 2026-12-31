@@ -114,6 +114,7 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
     # extraction job transactionally with the event. This runs in a savepoint:
     # grouping/enqueue failures roll back only the extraction bookkeeping and
     # never fail the event-recording operation itself.
+    group = None
     try:
         async with session.begin_nested():
             group, _ = await extraction_service.assign_event_to_group(
@@ -140,11 +141,44 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
                 commit=False,
             )
     except Exception as exc:
+        group = None
         logger.warning(
             "Extraction enqueue failed for event %s (event still recorded): %s",
             data.event_id,
             redact_text(str(exc))[:300],
         )
+
+    # Expensive LLM extraction is routed through a separate durable job that the
+    # synchronous inline deterministic trigger never claims. Its enqueue is
+    # isolated in its own savepoint so an optional LLM failure can never roll
+    # back deterministic grouping/job bookkeeping or event recording.
+    if group is not None:
+        try:
+            if extraction_service.should_enqueue_llm_extraction():
+                async with session.begin_nested():
+                    await processing_job_service.enqueue_job(
+                        session,
+                        ProcessingJobCreate(
+                            project_id=project_id,
+                            job_type=extraction_service.LLM_EXTRACTION_JOB_TYPE,
+                            payload={
+                                "group_id": str(group.id),
+                                "event_id": str(inserted_id),
+                                "activity_type": group.activity_type,
+                            },
+                            deduplication_key=(
+                                f"llm-group:{group.id}:{group.event_count}"
+                            ),
+                        ),
+                        commit=False,
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Optional LLM extraction enqueue failed for event %s "
+                "(deterministic processing remains durable): %s",
+                data.event_id,
+                redact_text(str(exc))[:300],
+            )
 
     await session.commit()
 

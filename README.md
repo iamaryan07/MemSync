@@ -104,9 +104,30 @@ saves remain `active`; optional evidence-based deterministic auto-activation
 never activates on LLM confidence alone. See
 `docs/phase2/milestone-6-deterministic-extraction.md`.
 
-LLM and embedding providers, hybrid retrieval, context assembly, conflict
-resolution, consolidation, expanded MCP/CLI interfaces, instruction and hook
-enhancements remain upcoming Phase 2 milestones.
+Milestone 7 adds optional provider interfaces and validated LLM extraction in
+`backend/app/providers/` and `backend/app/schemas/llm_extraction.py`, without a
+new migration. Providers remain disabled by default and core MemSync works
+without Ollama or any external service. The provider-independent async
+interface includes `OllamaLLMProvider` (`POST /api/chat` with JSON-schema
+`format`), an optional `OpenAICompatibleLLMProvider` (`POST
+/chat/completions` with strict `json_schema`) and a deterministic in-process
+test provider. LLM output is untrusted until parsed by strict Pydantic schemas
+(extra fields/lifecycle fields forbidden, bounded content/confidence/
+importance/evidence/relationships) and verified against the group's project,
+real source events with matching quotes, same-project non-deleted relationship
+targets and duplicate checks. Accepted LLM memories are always `candidate`,
+`user_confirmed=false`, `extraction_method=llm`; confidence can never trigger
+activation. Expensive LLM extraction is routed through a separate durable
+`llm_extract_events` job that the synchronous post-commit hook never claims
+(`process_pending_llm_jobs` is the explicit worker entry point); provider
+unavailability or invalid output falls back gracefully to deterministic
+processing without affecting event recording. Prompt/output/error data is
+redacted and provider credentials are never persisted or logged. See
+`docs/phase2/milestone-7-optional-llm-extraction.md`.
+
+Embedding providers, hybrid retrieval, context assembly, conflict resolution,
+consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
+remain upcoming Phase 2 milestones.
 
 ## Stack
 
@@ -248,10 +269,10 @@ them. Later milestones wire the retrieval/context settings into their services.
 | `MEMSYNC_PROCESSING_JOB_RETRY_BASE_SECONDS` | `30` | Base delay for retry backoff. |
 | `MEMSYNC_PROCESSING_JOB_RETRY_MAX_SECONDS` | `3600` | Maximum retry delay. |
 | `MEMSYNC_EXTRACTION_GROUP_WINDOW_MINUTES` | `120` | Event grouping window for extraction. |
-| `MEMSYNC_LLM_PROVIDER` | `disabled` | Optional LLM provider (`ollama` or OpenAI-compatible implementations when configured). |
-| `MEMSYNC_LLM_MODEL` | empty | Optional LLM model name. |
-| `MEMSYNC_LLM_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible endpoint. |
-| `MEMSYNC_LLM_API_KEY` | unset | Optional API key for an explicitly configured provider; never logged or stored in memories. |
+| `MEMSYNC_LLM_PROVIDER` | `disabled` | Optional LLM provider: `disabled`, `ollama` or `openai_compatible`. |
+| `MEMSYNC_LLM_MODEL` | empty | Model name required when an LLM provider is enabled. |
+| `MEMSYNC_LLM_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible endpoint (or OpenAI-compatible base URL). |
+| `MEMSYNC_LLM_API_KEY` | unset | Optional bearer key for an explicitly configured provider; never logged or stored in memories. |
 | `MEMSYNC_LLM_TIMEOUT_SECONDS` | `30` | LLM request timeout. |
 | `MEMSYNC_EMBEDDING_PROVIDER` | `disabled` | Optional embedding provider; semantic retrieval stays off while disabled. |
 | `MEMSYNC_EMBEDDING_MODEL` | empty | Optional embedding model identity stored with vectors. |
@@ -266,6 +287,16 @@ them. Later milestones wire the retrieval/context settings into their services.
 | `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` | `1200` | Smaller hard token budget for hook context injection. |
 | `MEMSYNC_CONTEXT_TOKENIZER` | `auto` | Tokenizer selection (`auto` uses deterministic fallback when unavailable). |
 | `MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN` | `4` | Documented deterministic token-count fallback divisor. |
+
+LLM extraction is disabled by default and never runs synchronously in hooks.
+To opt into local Ollama, set `MEMSYNC_LLM_PROVIDER=ollama` and
+`MEMSYNC_LLM_MODEL=<model>` (optionally `MEMSYNC_LLM_BASE_URL`); an
+OpenAI-compatible endpoint uses `MEMSYNC_LLM_PROVIDER=openai_compatible` with
+its base URL, model and optional API key. When enabled, event recording
+enqueues durable `llm_extract_events` jobs; `extraction_service.process_pending_llm_jobs`
+is the explicit worker path that validates structured output and falls back to
+deterministic extraction on provider failure. See
+`docs/phase2/milestone-7-optional-llm-extraction.md`.
 
 Docker Compose binds PostgreSQL to `127.0.0.1:${POSTGRES_PORT:-5432}:5432` and
 stores data in the named volume `memsync_pgdata`.
@@ -299,6 +330,10 @@ CLI (memsync) ──────────────────────
 - **Services** own validation, normalization, secret redaction, transactions,
   duplicate prevention and project isolation. Routes, MCP tools, CLI commands
   and hooks do not bypass them.
+- **Optional providers** (`backend/app/providers/`) sit behind a
+  provider-independent async interface. LLM providers are disabled by default
+  and only return raw text; the extraction service validates and redacts every
+  proposal before persistence.
 
 ### Database schema
 
@@ -380,7 +415,12 @@ Milestone 6 populates these tables from `event_service.record_event`
 (transactional grouping and `extract_events` job enqueue inside a savepoint,
 then a failure-isolated post-commit inline trigger) and processes them through
 `extraction_service.process_group` / `process_pending_jobs` using the durable
-job primitives. No LLM or embedding provider is required.
+job primitives. Milestone 7 reuses the same tables with `method='llm'` and
+`extraction_method='llm'` for optional provider-backed extraction; expensive
+LLM work uses a separate durable `llm_extract_events` job processed by
+`extraction_service.process_pending_llm_jobs`, while deterministic extraction
+remains the provider-free default and fallback. No LLM or embedding provider
+is required.
 
 ### Universal events and privacy
 
@@ -725,12 +765,13 @@ the rest of the HTTP API, admin endpoints have no authentication layer and must
 stay on the local loopback interface unless protected externally. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
 
-Milestones 5 and 6 add no new HTTP, MCP or CLI endpoints; durable processing
-jobs, event groups, extraction runs and outcomes are managed through the
-service layer and inspected in PostgreSQL/tests until later worker-interface
-milestones. Recording an event now enqueues extraction work and triggers
-lightweight deterministic processing after commit; failures never block event
-recording.
+Milestones 5–7 add no new HTTP, MCP or CLI endpoints; durable processing
+jobs, event groups, extraction runs/outcomes and optional LLM provider workers
+are managed through the service layer and inspected in PostgreSQL/tests until
+later worker-interface milestones. Recording an event now enqueues extraction
+work, optionally enqueues an isolated durable LLM job when a provider is
+configured, and triggers lightweight deterministic processing after commit;
+provider/enqueue failures never block event recording.
 
 `POST /events` returns `201` with `{"event": ..., "created": true}` on first
 insert and `200` with `created: false` for an idempotent duplicate; reuse of an
@@ -791,6 +832,18 @@ before persistence, transactional group/job enqueue, event-recording survival
 across extraction failures and worker failure handling against real
 PostgreSQL. See `docs/phase2/milestone-6-deterministic-extraction.md`.
 
+`backend/tests/test_llm_provider.py` and
+`backend/tests/test_llm_extraction.py` cover optional provider defaults/factory
+configuration, Ollama and OpenAI-compatible request/envelope contracts,
+sanitized transport errors, the deterministic scripted test provider, strict
+structured-output schema rejection, evidence/project/relationship validation
+(including foreign/cross-group/missing/fabricated quote rejection), validated
+LLM candidate provenance and idempotency, activation-policy bypass rejection,
+prompt/output/error redaction, durable `llm_extract_events` enqueue/worker
+lifecycle, retry/backoff/terminal failure, invalid-output handling and
+deterministic fallback when providers are unavailable or disabled. See
+`docs/phase2/milestone-7-optional-llm-extraction.md`.
+
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
 
@@ -836,13 +889,20 @@ honestly:
   primitives are available through `processing_job_service`; deterministic
   extraction groups events, enqueues durable jobs transactionally and processes
   at most one pending job per recorded event through a failure-isolated inline
-  trigger after commit. There is still no long-running background worker or
-  scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs. LLM and
-  embedding providers, hybrid retrieval, conflict resolution, consolidation,
-  layered context assembly and expanded MCP/CLI administration are delivered by
-  later Phase 2 milestones. Search remains deterministic literal term matching
-  for now, and embeddings are stored only if explicitly supplied and are not
-  generated.
+  trigger after commit. Optional LLM extraction is disabled by default; when
+  configured it enqueues separate durable `llm_extract_events` jobs that the
+  inline hook never claims, and `extraction_service.process_pending_llm_jobs`
+  must be driven explicitly (provider failures/invalid output fall back to
+  deterministic processing). There is still no long-running background worker
+  or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs or LLM
+  jobs. Automated tests use a deterministic test provider and mocked transport
+  rather than a live Ollama server. Embedding providers, hybrid retrieval,
+  conflict resolution, consolidation, layered context assembly and expanded
+  MCP/CLI administration are delivered by later Phase 2 milestones. Search
+  remains deterministic literal term matching for now, and embeddings are
+  stored only if explicitly supplied and are not generated. LLM duplicate
+  suppression is exact after normalization; near-duplicate/conflict resolution
+  and consolidation are later milestones.
 - Expiration and retention sweeps are not run by a background scheduler yet;
   invoke the lifecycle service or admin endpoints when running maintenance.
   Semantic expiration is disabled by default. Purge is explicit and irreversible
@@ -883,8 +943,9 @@ MemSync/
 │   │   ├── database/                # async engine, models, Alembic migrations
 │   │   ├── integrations/            # verified Claude/Codex MCP + hook config writers
 │   │   ├── mcp_server/              # standalone stdio MCP server (5 tools)
+│   │   ├── providers/               # optional provider-independent LLM interfaces (Ollama, OpenAI-compatible, deterministic test)
 │   │   ├── schemas/                 # Pydantic request/response models
-│   │   └── services/                # project/session/event/memory business logic
+│   │   └── services/                # project/session/event/memory/extraction business logic
 │   ├── tests/                       # unit, integration and acceptance tests
 │   ├── alembic.ini
 │   └── pyproject.toml
