@@ -3,17 +3,17 @@
 **One memory. Every AI coding agent.**
 
 MemSync is a local-first, agent-independent memory layer for AI coding
-assistants such as Claude Code and OpenAI Codex. Project knowledge is stored in
+assistants such as Claude Code, OpenAI Codex and OpenCode. Project knowledge is stored in
 a local PostgreSQL 17 database (with pgvector for optional semantic
 search) and shared through a FastAPI service, a standalone MCP server and a
 CLI. Knowledge saved while using one assistant can be retrieved by another
 without repeating project context.
 
-Phase 1 focuses on reliable capture, storage and retrieval. Memory extraction
-and search are deterministic and explicit; no LLM calls, external APIs,
-telemetry or frontend are required.
+Phase 1 (capture, storage, retrieval) and Phase 2 (the intelligent memory
+engine) are complete. Everything core is deterministic: no LLM calls, external
+APIs, telemetry or frontend are required.
 
-## What Phase 1 includes
+## What is included
 
 - **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
   with a persistent Docker volume. Schema managed by Alembic (Phase 1 baseline
@@ -41,173 +41,63 @@ telemetry or frontend are required.
   writers, the Phase 1 acceptance workflows (Tests 1–7) and Phase 2 migration
   upgrade/backfill/rollback against a populated database.
 
-### Phase 2 progress
+## How memory works
 
-Milestone 2 (Phase 2 schema foundation and backfill) is implemented in
-`0002_phase2_memory_schema`. It adds memory categories, lifecycle statuses,
-confidence/importance, extraction method and user-confirmation metadata,
-source-session provenance, embedding provider/model identity, optimistic-lock
-versioning, deletion/retention metadata, project memory revision, full-text
-search indexing, multi-source evidence, lifecycle transition history and the
-seeded `opencode` agent. Existing Phase 1 rows and relationships are preserved
-and backfilled conservatively.
+```text
+events -> grouping -> extraction -> validation -> deduplication -> memory
+```
 
-Milestone 3 adds the centralized lifecycle service
-(`backend/app/services/lifecycle_service.py`). It owns the
-`candidate`/`active`/`superseded`/`disputed`/`expired` transition matrix,
-immutable version snapshots, transition-history provenance, redaction before
-persistence, atomic project memory-revision increments and optimistic locking.
-Memory updates and lifecycle transitions accept optional `expected_version`
-values; stale writes return `409`. New additive endpoints expose transition and
-version history plus transactional lifecycle transitions. Existing Phase 1
-memory CRUD, MCP and CLI contracts remain compatible. See
-`docs/phase2/milestone-3-lifecycle-versioning.md`.
+- **Capture.** Agents record events through hooks, MCP or HTTP. Grouping and a
+  durable extraction job are written in the same transaction as the event, so a
+  processing failure never loses or rejects it.
+- **Extraction.** Decisions become semantic memories, resolved errors episodic
+  bug fixes and completed tasks working memories (hook turn summaries are not
+  extracted). Extracted memories are `candidate`s until reviewed, unless the
+  evidence-based auto-activation policy is enabled. `save_memory` is `active`
+  at once.
+- **Retrieval.** Structured filters and PostgreSQL full-text search, plus
+  pgvector similarity when an embedding provider is configured. Rankings are
+  cached per project memory revision.
+- **Context.** Project overview, long-term knowledge, current work and history,
+  within a hard token budget with provenance for every line.
+- **Conflicts.** Duplicates and simple contradictions are detected. A newer
+  user-confirmed or corroborated memory supersedes a weaker one; otherwise the
+  weaker or both sides are marked `disputed`. Content is never overwritten.
+- **Consolidation.** Run on request. Only provably identical statements merge;
+  the new memory keeps all evidence and the originals are `superseded`.
 
-Milestone 4 builds expiration, deletion, retention and administrative purge on
-the lifecycle service. Expiration policies use memory category, memory type and
-importance/relevance to mark `candidate`/`active`/`disputed` memories `expired`
-without deleting records. User deletion is a soft delete with separate
-`deleted_at`, redacted `deleted_by`/`deletion_reason` and `purge_after`
-metadata, immediate exclusion from ordinary reads, search, context and
-specialized status retrieval, and preserved versions, evidence, relations and
-audit history. Administrative endpoints inspect retained records and purge only
-user-deleted, retention-eligible rows; purge records a distinct audit event
-with preserved title/version after the memory row is permanently removed.
-`DELETE /memories/{id}` remains an empty `204` response. See
-`docs/phase2/milestone-4-expiration-deletion-retention.md`.
+### Lifecycle, expiration and deletion
 
-Milestone 5 adds the PostgreSQL-backed durable processing job/outbox
-foundation in migration `0003_phase2_processing_jobs` and
-`backend/app/services/processing_job_service.py`. `processing_jobs` tracks
-`pending`/`processing`/`completed`/`failed` state, attempts, retry count,
-redacted bounded errors, next retry time, processing timestamps, worker
-ownership, lease expiry and a fencing lease token. Enqueueing supports
-project-scoped deduplication and can participate atomically in caller
-transactions (`commit=False`), while claiming uses `FOR UPDATE SKIP LOCKED`,
-bounded retries with exponential backoff, token-checked completion/failure and
-stale-lease recovery. No external queue is required. See
-`docs/phase2/milestone-5-durable-processing.md`.
+Statuses are `candidate`, `active`, `superseded`, `disputed` and `expired`.
+Every change keeps a version and an audit record; writes accept
+`expected_version` and stale ones are refused. Only `active` memories appear in
+ordinary search and context.
 
-Milestone 6 adds deterministic event grouping and extraction in migration
-`0004_phase2_extraction` and
-`backend/app/services/extraction_service.py`. Recorded events are bucketed by
-project/session/activity within a configurable time window, linked through
-`event_group_members`, and processed into candidate memories using no LLM:
-decisions become semantic, resolved errors become episodic bugfixes and
-completed tasks become working memories, backed by `memory_evidence` rows.
-Grouping and durable `extract_events` job enqueueing happen transactionally
-with event recording; after commit a failure-isolated inline trigger processes
-at most one pending job. Extraction is idempotent per group/event set via
-`extraction_runs`/`extraction_outcomes`, rejects missing evidence and
-project-mismatched membership, suppresses duplicates and redacts before
-persistence. Extracted candidates stay `candidate` by default while explicit
-saves remain `active`; optional evidence-based deterministic auto-activation
-(`MEMSYNC_AUTO_ACTIVATE_DETERMINISTIC`, `MEMSYNC_AUTO_ACTIVATE_MIN_CONFIDENCE`)
-never activates on LLM confidence alone. See
-`docs/phase2/milestone-6-deterministic-extraction.md`.
+| Operation | Effect | Reversible |
+|---|---|---|
+| Expiration | Status `expired` by category, type and importance policy; record kept | History kept |
+| Supersession | Older memory linked to its replacement | History kept |
+| User deletion | Hidden from retrieval at once; retained for `MEMSYNC_DELETED_MEMORY_RETENTION_DAYS` | No restore command |
+| Purge | Permanently removes eligible deleted memories; a purge audit record remains | No |
 
-Milestone 7 adds optional provider interfaces and validated LLM extraction in
-`backend/app/providers/` and `backend/app/schemas/llm_extraction.py`, without a
-new migration. Providers remain disabled by default and core MemSync works
-without Ollama or any external service. The provider-independent async
-interface includes `OllamaLLMProvider` (`POST /api/chat` with JSON-schema
-`format`), an optional `OpenAICompatibleLLMProvider` (`POST
-/chat/completions` with strict `json_schema`) and a deterministic in-process
-test provider. LLM output is untrusted until parsed by strict Pydantic schemas
-(extra fields/lifecycle fields forbidden, bounded content/confidence/
-importance/evidence/relationships) and verified against the group's project,
-real source events with matching quotes, same-project non-deleted relationship
-targets and duplicate checks. Accepted LLM memories are always `candidate`,
-`user_confirmed=false`, `extraction_method=llm`; confidence can never trigger
-activation. Expensive LLM extraction is routed through a separate durable
-`llm_extract_events` job that the synchronous post-commit hook never claims
-(`process_pending_llm_jobs` is the explicit worker entry point); provider
-unavailability or invalid output falls back gracefully to deterministic
-processing without affecting event recording. Prompt/output/error data is
-redacted and provider credentials are never persisted or logged. See
-`docs/phase2/milestone-7-optional-llm-extraction.md`.
+Expiration and purge run only when you invoke them (`memsync memory expire`,
+`memsync memory purge`, or the admin endpoints).
 
-Milestone 8 adds duplicate detection, conflict records and conflict resolution
-in migration `0005_phase2_conflicts`, `deduplication_service`,
-`conflict_service` and `conflict_llm_service`:
+### Upgrading from Phase 1
 
-- **Duplicates** are found by normalized exact match, lexical similarity,
-  stemmed PostgreSQL full-text overlap and, only within the same embedding
-  provider/model, vector distance. Detection is read-only.
-- **Contradictions** are flagged deterministically when two same-category,
-  non-episodic memories differ only by a negation, a numeric value or a
-  mutually exclusive term. Other pairs can be recorded manually.
-- **Evidence decides**: a newer active memory that is user-confirmed (or
-  corroborated by two or more events) supersedes a weaker older one. Otherwise
-  each side that is not strictly stronger is marked `disputed`, so an
-  unverified claim never hides verified knowledge.
-- **Resolution** (`supersede_older`, `supersede_newer`, `keep_both`,
-  `dismiss`) checks optional expected versions and never rewrites content.
-- Optional LLM analysis is validated against both memories and is advisory
-  only.
+Back up, then run `uv run memsync db setup`. It applies migrations `0002`–`0006`
+and backfills existing memories as active, user-confirmed knowledge. Until then
+the current code cannot read a Phase 1 schema.
 
-Extraction checks new candidates, and explicit saves and updates check the
-written memory, after committing. Two contradicting explicit saves are therefore
-both marked `disputed` and leave default search and context. Deleting, expiring,
-superseding or activating one side dismisses the conflict and restores the
-other. Conflicts are resolved over HTTP or MCP (Milestone 13). See
-`docs/phase2/milestone-8-deduplication-conflicts.md`.
+Rolling back (`uv run alembic -c backend/alembic.ini downgrade
+0001_initial_schema`) keeps memories and events but **drops all Phase 2 data**:
+deleted memories reappear and unreviewed, disputed or superseded ones look like
+any other. Restore a backup instead where possible.
 
-Milestone 9 adds non-destructive memory consolidation in
-`consolidation_service`, without a migration. Only provably identical
-statements (or a few fixed rephrasings) with compatible type, title context and
-time period are merged, never merely similar ones. A new memory receives the
-union of the evidence and `consolidated_from` links; the originals are kept as
-`superseded`. Expected versions and row locks protect concurrent merges, and
-the project memory revision is bumped in the same transaction. It runs only
-when called (over HTTP or MCP since Milestone 13). See
-`docs/phase2/milestone-9-consolidation.md`.
+### Design documents
 
-Milestone 10 replaces literal-only search with hybrid retrieval, without a
-migration: structured filters, PostgreSQL full-text search and, when an
-embedding provider is configured, pgvector similarity within the same
-provider/model only, combined by configurable ranking with deduplication and
-bounded pagination. Embeddings are disabled by default; Ollama is the first
-supported provider and the model must produce exactly 1536 dimensions. See
-`docs/phase2/milestone-10-hybrid-retrieval.md`.
-
-Milestone 11 caches retrieval rankings in each process, keyed by the project's
-memory revision plus the query, filters and ranking configuration. Every
-memory-affecting write increments that revision in its own transaction, so
-committed changes from any process are visible on the next search and rolled
-back writes change nothing. Only ids and scores are cached; rows are re-read
-from PostgreSQL. Migration `0006_phase2_retrieval_indexes` adds two indexes for
-ordered reads (run `memsync db setup` to apply it). See
-`docs/phase2/milestone-11-retrieval-caching.md`.
-
-Milestone 12 adds layered context assembly
-(`backend/app/services/context_service.py`): project overview, long-term
-knowledge, current working context and history, within a hard token budget,
-with provenance for every line. Claude Code and Codex session-start hooks
-inject it. `get_project_context` keeps its response shape and now selects
-memories through the retrieval engine. No schema change. See
-`docs/phase2/milestone-12-context-assembly.md`.
-
-Milestone 13 exposes assembled context, hybrid search, memory provenance,
-processing state, conflicts, consolidation and retention state through both
-HTTP and MCP, using the same services. The five original MCP tools are
-unchanged. No schema change. See
-`docs/phase2/milestone-13-api-mcp-extensions.md`.
-
-Milestone 14 adds CLI administration (`memsync memory | jobs | conflicts |
-consolidate | context`) over the same services, plus provider, policy, job and
-schema diagnostics. No schema change. See
-`docs/phase2/milestone-14-cli-administration.md`.
-
-Milestone 15 adds instruction templates for Claude Code, Codex and OpenCode
-and a safe OpenCode project setup. No schema change. See
-`docs/phase2/milestone-15-instructions-opencode.md`.
-
-Milestone 16 bounds Claude Code and Codex hooks by their installed timeouts and
-drains queued deterministic extraction at `Stop` and `SessionEnd`. No schema
-change and no reconnect needed. See `docs/phase2/milestone-16-hook-lifecycle.md`.
-
-End-to-end verification remains the final Phase 2 milestone.
+Each Phase 2 milestone is described in `docs/phase2/`; the acceptance audit is
+in `docs/phase2/milestone-17-end-to-end-verification.md`.
 
 ## Stack
 
@@ -953,79 +843,12 @@ The suite uses a real PostgreSQL database named `memsync_test` (never SQLite).
 It is recreated and migrated once per pytest session; override the target with
 `MEMSYNC_TEST_DATABASE_URL` (the database name must end with `_test`).
 
-`backend/tests/test_migration_phase2.py` additionally creates a dedicated
-temporary `memsync_migration_test` database, upgrades a populated
-`0001_initial_schema` database to head, verifies preserved rows/relationships,
-backfilled classification/provenance, full-text search, the `processing_jobs`
-schema and the `0004` grouping/extraction schema, then downgrades and
-re-upgrades. It also verifies the `0002`↔`0003` and `0003`↔`0004` migration
-round-trips. See `docs/phase2/milestone-2-schema-foundation.md`,
-`docs/phase2/milestone-5-durable-processing.md` and
-`docs/phase2/milestone-6-deterministic-extraction.md`.
-
-`backend/tests/test_lifecycle_service.py` and
-`backend/tests/test_lifecycle_api.py` cover lifecycle transitions, version and
-transition provenance, redaction, optimistic-lock conflicts, rollback
-consistency and concurrent updates/transitions against real PostgreSQL. See
-`docs/phase2/milestone-3-lifecycle-versioning.md`.
-
-`backend/tests/test_retention_service.py` and
-`backend/tests/test_retention_api.py` cover expiration policy behavior,
-category/type/relevance rules, soft-deletion metadata and retrieval exclusion,
-retention eligibility, administrative purge guardrails, rollback consistency,
-`DELETE → 204` compatibility and distinct expire/supersede/delete/purge audit
-records against real PostgreSQL. See
-`docs/phase2/milestone-4-expiration-deletion-retention.md`.
-
-`backend/tests/test_processing_job_service.py` covers durable job policy and
-backoff, enqueue/claim/renew/complete lifecycle, project-scoped and global
-deduplication, transactional enqueue rollback, failure isolation from the
-original event transaction, concurrent worker exclusion, retry/failure policy,
-error redaction, stale-lease recovery, token fencing, restart persistence and
-idempotent retries against real PostgreSQL. See
-`docs/phase2/milestone-5-durable-processing.md`.
-
-`backend/tests/test_consolidation_service.py` covers consolidation grouping,
-evidence union, preserved originals, refusal of similar but distinct memories,
-stale and concurrent merges and rollback. See
-`docs/phase2/milestone-9-consolidation.md`.
-
-`backend/tests/test_extraction_service.py` covers deterministic grouping by
-project/session/activity/window, working/semantic/episodic classification,
-provider-free extraction, idempotent reprocessing and duplicate suppression,
-candidate vs explicit-active behavior, evidence-based auto-activation (with
-the LLM guard), missing-evidence and project-mismatch rejection, redaction
-before persistence, transactional group/job enqueue, event-recording survival
-across extraction failures and worker failure handling against real
-PostgreSQL. See `docs/phase2/milestone-6-deterministic-extraction.md`.
-
-`backend/tests/test_llm_provider.py` and
-`backend/tests/test_llm_extraction.py` cover optional provider defaults/factory
-configuration, Ollama and OpenAI-compatible request/envelope contracts,
-sanitized transport errors, the deterministic scripted test provider, strict
-structured-output schema rejection, evidence/project/relationship validation
-(including foreign/cross-group/missing/fabricated quote rejection), validated
-LLM candidate provenance and idempotency, activation-policy bypass rejection,
-prompt/output/error redaction, durable `llm_extract_events` enqueue/worker
-lifecycle, retry/backoff/terminal failure, invalid-output handling and
-deterministic fallback when providers are unavailable or disabled. See
-`docs/phase2/milestone-7-optional-llm-extraction.md`.
-
-`backend/tests/test_deduplication_service.py` and
-`backend/tests/test_conflict_service.py` cover duplicate detection, embedding
-space isolation, contradiction rules, evidence-based supersession, disputes,
-resolution, optimistic locking (including real concurrent connections) and
-validated LLM proposals. See
-`docs/phase2/milestone-8-deduplication-conflicts.md`.
-
-`backend/tests/test_retrieval_service.py` covers structured and full-text
-retrieval, semantic retrieval with deterministic embeddings, dimension and
-provider/model compatibility, graceful degradation, ranking, deduplication,
-pagination, candidate bounds and embedding storage.
-
-`backend/tests/test_retrieval_cache.py` commits for real and covers cache
-hits, misses, TTL and size bounds, invalidation by every kind of memory write,
-rollback safety, changes made by another process and index use.
+`test_migration_phase2.py` upgrades and downgrades a populated Phase 1 database
+in a temporary `memsync_migration_test` database.
+`test_phase2_end_to_end.py` runs the installed CLI, MCP server, hooks and a
+real HTTP server against `memsync_e2e_test`, including killed and concurrent
+workers, unavailable providers and every migration step. The other modules in
+`backend/tests/` are named after the service or interface they cover.
 
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
@@ -1060,58 +883,30 @@ uv run pytest backend/tests/test_acceptance.py -q
   traceback-free errors for an unavailable PostgreSQL server across CLI, API,
   MCP and hook entry points, and for invalid Claude/Codex integration config.
 
-## Known Phase 1 limitations
+## Known limitations
 
-These are intentional scope boundaries or current agent limitations, documented
-honestly:
-
-- Memory creation is explicit (`save_memory` / API / services) and deterministic,
-  and lifecycle transitions, policy expiration, soft deletion, retention
-  inspection and administrative purge are available through the lifecycle
-  service and HTTP API. Durable PostgreSQL-backed job/outbox state and worker
-  primitives are available through `processing_job_service`; deterministic
-  extraction groups events, enqueues durable jobs transactionally and processes
-  at most one pending job per recorded event through a failure-isolated inline
-  trigger after commit. Optional LLM extraction is disabled by default; when
-  configured it enqueues separate durable `llm_extract_events` jobs that the
-  inline hook never claims, and `extraction_service.process_pending_llm_jobs`
-  must be driven explicitly (provider failures/invalid output fall back to
-  deterministic processing). There is still no long-running background worker
-  or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs. Automated tests use a deterministic test provider and mocked transport
-  rather than a live Ollama server. Embeddings are generated only with a
-  configured provider, only on explicit create/update or through
-  `embedding_service.embed_pending_memories`, which nothing schedules yet.
-  Keyword matching is English-stemmed. LLM duplicate
-  suppression is exact after normalization; near-duplicates are reported, and
-  consolidation merges only the narrow cases described in Milestone 9. Contradiction rules are
-  English-only, compare whole memory contents and miss paraphrased
-  contradictions.
-- Expiration and retention sweeps are not run by a background scheduler yet;
-  invoke the lifecycle service or admin endpoints when running maintenance.
-  Semantic expiration is disabled by default. Purge is explicit and irreversible
-  (there is no restore/undelete), and admin endpoints rely on the same
-  loopback-only/no-authentication deployment model as the rest of the HTTP API.
-- Automatic hook capture is limited to what the agents actually expose. Neither
-  integration auto-captures `task_started`, `decision_recorded`,
-  `error_resolved` or `git_change`; record those explicitly with
-  `record_event` / `POST /events` when useful.
-- **Codex error capture is not implemented**: codex-cli 0.163.0 has no
-  `PostToolUseFailure` hook and its `PostToolUse` tool-response shape is
-  untyped, so `error_encountered` is only captured automatically for Claude
-  Bash failures. Codex also only observes file edits through the `apply_patch`
-  tool.
-- **Codex hooks require explicit trust** in `/hooks` after `memsync connect
-  codex`; MemSync verifies the written config and hook command with a
-  self-test but does not claim the hooks will run until the developer trusts
-  them.
-- Automated tests do not launch a live Claude Code or Codex model session. They
-  verify generated configuration formats, config preservation/rollback, MCP
-  handshakes and stdio tool calls, real hook payload translation/persistence,
-  and CLI diagnostics. The installed CLIs' config loaders were used to verify
-  the formats during implementation.
-- WSL and Windows paths are not translated automatically; run the agents in
-  the same environment where `memsync connect` was executed.
-- No frontend, dashboard, cloud service or telemetry is included in Phase 1.
+- There is no background worker or scheduler. Deterministic extraction runs
+  after recorded events and at `Stop`/`SessionEnd`; LLM jobs, expiration, purge,
+  conflict detection sweeps and consolidation run only when invoked.
+- Event groups and extraction runs/outcomes can only be inspected in PostgreSQL.
+- Embeddings are generated only with a configured provider, on create/update;
+  `embedding_service.embed_pending_memories` has no command yet.
+- Keyword matching and contradiction rules are English-oriented. Contradiction
+  rules miss paraphrases; consolidation merges only narrow cases.
+- Deleted memories cannot be restored. Migration rollback drops Phase 2 data.
+- The HTTP API, including admin endpoints, has no authentication; keep it on
+  loopback.
+- Hook capture is limited to what agents expose: `task_started`,
+  `decision_recorded`, `error_resolved` and `git_change` are not captured
+  automatically; record them with `record_event`.
+- Codex errors are not captured (no suitable hook) and file edits are seen only
+  through `apply_patch`. Codex hooks need trust in `/hooks`.
+- OpenCode has no MemSync hooks. Instructions are guidance; an agent may not
+  call the tools.
+- Automated tests do not drive live Claude Code, Codex or LLM sessions.
+- WSL and Windows paths are not translated; run agents where
+  `memsync connect` was executed.
+- No frontend, dashboard, cloud sync, team features or telemetry.
 
 ## Project layout
 
@@ -1126,14 +921,14 @@ MemSync/
 │   │   ├── database/                # async engine, models, Alembic migrations
 │   │   ├── integrations/            # Claude/Codex/OpenCode config writers and instruction templates
 │   │   ├── mcp_server/              # standalone stdio MCP server
-│   │   ├── providers/               # optional provider-independent LLM interfaces (Ollama, OpenAI-compatible, deterministic test)
+│   │   ├── providers/               # optional LLM and embedding providers
 │   │   ├── schemas/                 # Pydantic request/response models
-│   │   └── services/                # project/session/event/memory/extraction business logic
+│   │   └── services/                # all business logic, shared by API, MCP, CLI and hooks
 │   ├── tests/                       # unit, integration and acceptance tests
 │   ├── alembic.ini
 │   └── pyproject.toml
 ├── cli/
-│   ├── memsync_cli/                 # Typer CLI (main.py, database.py, state.py)
+│   ├── memsync_cli/                 # Typer CLI (main.py, admin.py, agents.py)
 │   └── pyproject.toml
 ├── docker-compose.yml               # PostgreSQL 17 + pgvector, localhost only
 ├── pyproject.toml                   # uv workspace + pytest config
