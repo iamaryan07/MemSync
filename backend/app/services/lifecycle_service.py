@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import attributes, joinedload
 from sqlalchemy.orm.util import identity_key
@@ -639,6 +639,12 @@ async def record_memory_update(
         raise InvalidDataError("Memory must be persisted before recording an update.")
     memory.title = redact_text(memory.title)
     memory.content = redact_text(memory.content)
+    state = inspect(memory)
+    if any(state.attrs[name].history.has_changes() for name in ("title", "content")):
+        # The stored vector described the old text.
+        memory.embedding = None
+        memory.embedding_provider = None
+        memory.embedding_model = None
     next_version = int(memory.version) + 1
     memory.version = next_version
     snapshot = create_version_snapshot(

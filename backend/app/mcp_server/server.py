@@ -153,8 +153,9 @@ def create_mcp_server(
             int, Field(ge=1, le=memory_service.MAX_SEARCH_LIMIT)
         ] = memory_service.DEFAULT_SEARCH_LIMIT,
     ) -> MemorySearchResult:
-        """Search memories in one project deterministically (no embeddings).
-        Results are ordered newest-updated first."""
+        """Search memories in one project. Every query word must match (literally
+        or as a word stem); if embeddings are configured, semantically similar
+        memories are included too. Results are ordered by relevance."""
         async with _translated_tool_errors():
             async with session_scope_provider() as session:
                 memories = await memory_service.search_memory(

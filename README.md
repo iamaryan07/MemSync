@@ -4,7 +4,7 @@
 
 MemSync is a local-first, agent-independent memory layer for AI coding
 assistants such as Claude Code and OpenAI Codex. Project knowledge is stored in
-a local PostgreSQL 17 database (with pgvector reserved for future semantic
+a local PostgreSQL 17 database (with pgvector for optional semantic
 search) and shared through a FastAPI service, a standalone MCP server and a
 CLI. Knowledge saved while using one assistant can be retrieved by another
 without repeating project context.
@@ -162,9 +162,16 @@ the project memory revision is bumped in the same transaction. It runs only
 when called; there is no HTTP, MCP or CLI surface yet. See
 `docs/phase2/milestone-9-consolidation.md`.
 
-Embedding providers, hybrid retrieval, context assembly, expanded MCP/CLI
-interfaces, instruction and hook enhancements remain upcoming Phase 2
-milestones.
+Milestone 10 replaces literal-only search with hybrid retrieval, without a
+migration: structured filters, PostgreSQL full-text search and, when an
+embedding provider is configured, pgvector similarity within the same
+provider/model only, combined by configurable ranking with deduplication and
+bounded pagination. Embeddings are disabled by default; Ollama is the first
+supported provider and the model must produce exactly 1536 dimensions. See
+`docs/phase2/milestone-10-hybrid-retrieval.md`.
+
+Retrieval caching, context assembly, expanded MCP/CLI interfaces, instruction
+and hook enhancements remain upcoming Phase 2 milestones.
 
 ## Stack
 
@@ -321,6 +328,7 @@ them. Later milestones wire the retrieval/context settings into their services.
 | `MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS` | `60` | Project-revision-keyed retrieval cache TTL. |
 | `MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES` | `512` | In-process retrieval cache size bound. |
 | `MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD` / `_SEMANTIC` / `_IMPORTANCE` / `_CONFIDENCE` / `_RECENCY` | `0.40` / `0.30` / `0.15` / `0.10` / `0.05` | Hybrid ranking signal weights. |
+| `MEMSYNC_RETRIEVAL_WEIGHT_STATUS` / `_CATEGORY` | `0.10` / `0.05` | Ranking weights for lifecycle status and category. |
 | `MEMSYNC_SEMANTIC_MAX_DISTANCE` | `0.45` | Maximum cosine distance for semantic matches. |
 | `MEMSYNC_CONTEXT_TOKEN_BUDGET` | `2000` | Hard token budget for assembled context. |
 | `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` | `1200` | Smaller hard token budget for hook context injection. |
@@ -492,7 +500,7 @@ stdio and is intentionally separate from the FastAPI HTTP server.
 | Tool | Key inputs | Result |
 |---|---|---|
 | `get_project_context` | `project_id` (required); optional `memory_limit` 1–200 (default 50), `event_limit` 0–100 (default 10), `memory_type` | `{project, memories, recent_events, counts}` scoped to one project |
-| `search_memory` | `project_id`, `query` (required); optional `memory_type`, `limit` 1–100 (default 20) | `{project_id, query, count, memories}` — deterministic case-insensitive substring matching where every whitespace-separated query term must match the title or content; newest updated first |
+| `search_memory` | `project_id`, `query` (required); optional `memory_type`, `limit` 1–100 (default 20) | `{project_id, query, count, memories}` — every whitespace-separated query term must match the title or content (literally or as a word stem), plus semantically similar memories when embeddings are configured; ordered by relevance |
 | `save_memory` | `project_id`, `title`, `content` (required); optional `memory_type` (default `note`), `source_agent`, `source_event_id` | Full memory object with provenance; secrets redacted |
 | `record_event` | `project_id`, `agent`, `event_type` (required); optional `payload`, `event_id`, `session_id`, `timestamp` | `{event, created}`; duplicate `event_id` in the same project returns the original event with `created: false` |
 | `get_recent_activity` | `project_id` (required); optional `limit` 1–500 (default 20), `event_type`, `agent`, `session_id` | `{project_id, count, events}` newest first |
@@ -900,6 +908,11 @@ resolution, optimistic locking (including real concurrent connections) and
 validated LLM proposals. See
 `docs/phase2/milestone-8-deduplication-conflicts.md`.
 
+`backend/tests/test_retrieval_service.py` covers structured and full-text
+retrieval, semantic retrieval with deterministic embeddings, dimension and
+provider/model compatibility, graceful degradation, ranking, deduplication,
+pagination, candidate bounds and embedding storage.
+
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
 
@@ -952,12 +965,12 @@ honestly:
   deterministic processing). There is still no long-running background worker
   or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs or LLM
   jobs. Automated tests use a deterministic test provider and mocked transport
-  rather than a live Ollama server. Embedding providers, hybrid retrieval,
-  layered context assembly and expanded
+  rather than a live Ollama server. Layered context assembly and expanded
   MCP/CLI administration (including conflict inspection/resolution) are
-  delivered by later Phase 2 milestones. Search
-  remains deterministic literal term matching for now, and embeddings are
-  stored only if explicitly supplied and are not generated. LLM duplicate
+  delivered by later Phase 2 milestones. Embeddings are generated only with a
+  configured provider, only on explicit create/update or through
+  `embedding_service.embed_pending_memories`, which nothing schedules yet.
+  Keyword matching is English-stemmed. LLM duplicate
   suppression is exact after normalization; near-duplicates are reported, and
   consolidation merges only the narrow cases described in Milestone 9. Contradiction rules are
   English-only, compare whole memory contents and miss paraphrased

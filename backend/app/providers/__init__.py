@@ -5,6 +5,16 @@ provider; callers construct one explicitly or through ``build_llm_provider``
 when the corresponding configuration is enabled.
 """
 
+from app.providers.embedding import (
+    DeterministicEmbeddingProvider,
+    EmbeddingProvider,
+    EmbeddingProviderConfigurationError,
+    EmbeddingProviderError,
+    EmbeddingProviderResponseError,
+    EmbeddingProviderUnavailableError,
+    OllamaEmbeddingProvider,
+    build_embedding_provider,
+)
 from app.providers.llm import (
     DeterministicLLMProvider,
     DeterministicTestLLMProvider,
@@ -22,6 +32,14 @@ from app.providers.llm import (
 )
 
 __all__ = [
+    "DeterministicEmbeddingProvider",
+    "EmbeddingProvider",
+    "EmbeddingProviderConfigurationError",
+    "EmbeddingProviderError",
+    "EmbeddingProviderResponseError",
+    "EmbeddingProviderUnavailableError",
+    "OllamaEmbeddingProvider",
+    "build_embedding_provider",
     "DeterministicLLMProvider",
     "DeterministicTestLLMProvider",
     "LLMProvider",

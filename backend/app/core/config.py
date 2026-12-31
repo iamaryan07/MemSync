@@ -182,7 +182,10 @@ class Settings(BaseSettings):
 
     # --- Phase 2: retrieval and context -----------------------------------
     retrieval_candidate_limit: int = Field(
-        default=100, validation_alias="MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT"
+        default=100,
+        ge=1,
+        le=1000,
+        validation_alias="MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT",
     )
     retrieval_cache_ttl_seconds: float = Field(
         default=60.0, validation_alias="MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS"
@@ -191,22 +194,52 @@ class Settings(BaseSettings):
         default=512, validation_alias="MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES"
     )
     retrieval_weight_keyword: float = Field(
-        default=0.40, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD"
+        default=0.40,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD",
     )
     retrieval_weight_semantic: float = Field(
-        default=0.30, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_SEMANTIC"
+        default=0.30,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_SEMANTIC",
     )
     retrieval_weight_importance: float = Field(
-        default=0.15, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_IMPORTANCE"
+        default=0.15,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_IMPORTANCE",
     )
     retrieval_weight_confidence: float = Field(
-        default=0.10, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_CONFIDENCE"
+        default=0.10,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_CONFIDENCE",
     )
     retrieval_weight_recency: float = Field(
-        default=0.05, validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_RECENCY"
+        default=0.05,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_RECENCY",
+    )
+    retrieval_weight_status: float = Field(
+        default=0.10,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_STATUS",
+    )
+    retrieval_weight_category: float = Field(
+        default=0.05,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_WEIGHT_CATEGORY",
     )
     semantic_max_distance: float = Field(
-        default=0.45, validation_alias="MEMSYNC_SEMANTIC_MAX_DISTANCE"
+        default=0.45,
+        ge=0,
+        le=2,
+        validation_alias="MEMSYNC_SEMANTIC_MAX_DISTANCE",
     )
     context_token_budget: int = Field(
         default=2000, validation_alias="MEMSYNC_CONTEXT_TOKEN_BUDGET"

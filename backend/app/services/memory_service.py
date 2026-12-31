@@ -6,10 +6,11 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from app.core.config import get_settings
 from app.core.exceptions import ConflictError, InvalidDataError, NotFoundError
 from app.core.logging import get_logger
 from app.core.redaction import redact_text
@@ -26,7 +27,13 @@ from app.schemas.memory import (
     category_for_memory_type,
 )
 from app.schemas.project import ProjectRead
-from app.services import conflict_service, event_service, lifecycle_service
+from app.services import (
+    conflict_service,
+    embedding_service,
+    event_service,
+    lifecycle_service,
+    retrieval_service,
+)
 from app.services.agent_service import get_agent_by_name
 from app.services.event_service import get_event
 from app.services.project_service import get_project
@@ -44,11 +51,6 @@ DEFAULT_CONTEXT_EVENTS = 10
 def _memory_query():
     """Base query that eagerly loads the source agent relationship."""
     return select(Memory).options(joinedload(Memory.source_agent))
-
-
-def _escape_like(value: str) -> str:
-    """Escape ILIKE wildcard characters so user input is matched literally."""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _resolve_memory_type(memory_type: MemoryType | str) -> str:
@@ -127,6 +129,7 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
         raise
 
     created_id = memory.id
+    await embedding_service.embed_memory_best_effort(session, created_id)
     await _check_conflicts(session, project_id, created_id)
     stored = await get_memory(session, created_id)
     logger.info("Created memory %s for project %s", stored.id, project_id)
@@ -254,6 +257,7 @@ async def update_memory(
         raise
 
     if project_id is not None:
+        await embedding_service.embed_memory_best_effort(session, memory_id)
         await _check_conflicts(session, project_id, memory_id)
     stored = await get_memory(session, memory_id)
     if next_version is not None:
@@ -310,46 +314,42 @@ async def search_memory(
     limit: int = DEFAULT_SEARCH_LIMIT,
     statuses: Sequence[MemoryStatus | str] | None = None,
 ) -> list[Memory]:
-    """Deterministic, project-scoped case-insensitive substring search.
+    """Project-scoped hybrid search returning the best-ranked memories.
 
-    Every whitespace-separated term must match the title or content. LIKE
-    wildcards in the query are matched literally. Results are newest-updated
-    first. Active, non-deleted memories are returned by default; explicit
-    ``statuses`` enable specialized lifecycle retrieval, while user-deleted
-    memories are always excluded from ordinary retrieval. Embeddings/semantic
-    search are intentionally not used yet.
+    Every whitespace-separated term must match the title or content (literally,
+    or as a stemmed word); LIKE wildcards are matched literally. With an
+    embedding provider configured, semantically close memories are included
+    too. Results are ranked (see ``retrieval_service``), newest-updated first
+    among equals. Active, non-deleted memories are returned by default;
+    explicit ``statuses`` enable specialized lifecycle retrieval.
     """
     if limit < 1 or limit > MAX_SEARCH_LIMIT:
         raise InvalidDataError(f"limit must be between 1 and {MAX_SEARCH_LIMIT}.")
     cleaned = (query or "").strip()
     if not cleaned:
         raise InvalidDataError("query must not be empty.")
-    status_values = _resolve_status_filter(statuses)
-
-    await get_project(session, project_id)
-
-    statement = _memory_query().where(
-        Memory.project_id == project_id,
-        Memory.deleted_at.is_(None),
-        Memory.status.in_(status_values),
+    settings = get_settings()
+    result = await retrieval_service.retrieve_memories(
+        session,
+        project_id,
+        cleaned,
+        filters=retrieval_service.RetrievalFilters(
+            statuses=_resolve_status_filter(statuses),
+            memory_types=(
+                None if memory_type is None else [_resolve_memory_type(memory_type)]
+            ),
+        ),
+        limit=limit,
+        # A large ``limit`` must not be cut short by a small candidate bound.
+        settings=settings.model_copy(
+            update={
+                "retrieval_candidate_limit": max(
+                    settings.retrieval_candidate_limit, limit
+                )
+            }
+        ),
     )
-    if memory_type is not None:
-        statement = statement.where(Memory.memory_type == _resolve_memory_type(memory_type))
-
-    for term in cleaned.split():
-        pattern = f"%{_escape_like(term)}%"
-        statement = statement.where(
-            or_(
-                Memory.title.ilike(pattern, escape="\\"),
-                Memory.content.ilike(pattern, escape="\\"),
-            )
-        )
-
-    statement = statement.order_by(
-        Memory.updated_at.desc(), Memory.created_at.desc(), Memory.id.desc()
-    ).limit(limit)
-    result = await session.execute(statement)
-    return list(result.scalars().all())
+    return [item.memory for item in result.items]
 
 
 async def get_project_context(
