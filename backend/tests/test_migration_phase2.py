@@ -29,7 +29,8 @@ MIGRATION_DATABASE_NAME = "memsync_migration_test"
 PHASE1_REVISION = "0001_initial_schema"
 PHASE2_REVISION = "0002_phase2_memory_schema"
 PHASE3_REVISION = "0003_phase2_processing_jobs"
-HEAD_REVISION = PHASE3_REVISION
+PHASE4_REVISION = "0004_phase2_extraction"
+HEAD_REVISION = PHASE4_REVISION
 
 
 def _alembic_config(database_url: str) -> AlembicConfig:
@@ -499,6 +500,134 @@ async def _assert_phase2_migration(
             } <= job_indexes
             assert await conn.scalar(text("SELECT COUNT(*) FROM processing_jobs")) == 0
 
+            # --- Deterministic grouping and extraction schema ---------------
+            for table_name, expected_columns in (
+                (
+                    "event_groups",
+                    {
+                        "id",
+                        "project_id",
+                        "session_id",
+                        "agent_id",
+                        "group_key",
+                        "activity_type",
+                        "event_count",
+                        "first_event_at",
+                        "last_event_at",
+                        "created_at",
+                        "updated_at",
+                    },
+                ),
+                (
+                    "event_group_members",
+                    {"id", "group_id", "event_id", "project_id", "created_at"},
+                ),
+                (
+                    "extraction_runs",
+                    {
+                        "id",
+                        "group_id",
+                        "project_id",
+                        "run_key",
+                        "method",
+                        "status",
+                        "covered_event_count",
+                        "created_count",
+                        "duplicate_count",
+                        "rejected_count",
+                        "skipped_count",
+                        "started_at",
+                        "finished_at",
+                        "error",
+                        "created_at",
+                        "updated_at",
+                    },
+                ),
+                (
+                    "extraction_outcomes",
+                    {
+                        "id",
+                        "run_id",
+                        "group_id",
+                        "project_id",
+                        "outcome",
+                        "memory_id",
+                        "event_id",
+                        "title",
+                        "category",
+                        "memory_type",
+                        "confidence",
+                        "reason",
+                        "metadata",
+                        "created_at",
+                    },
+                ),
+            ):
+                assert table_name in tables
+                columns = {
+                    row["column_name"]
+                    for row in await _fetch_rows(
+                        conn,
+                        "SELECT column_name FROM information_schema.columns "
+                        f"WHERE table_schema = 'public' AND table_name = '{table_name}'",
+                    )
+                }
+                assert expected_columns <= columns, table_name
+                assert (
+                    await conn.scalar(
+                        text(f"SELECT COUNT(*) FROM {table_name}")
+                    )
+                    == 0
+                )
+
+            group_indexes = {
+                row["indexname"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename = 'event_groups'",
+                )
+            }
+            assert {
+                "uq_event_groups_project_group_key",
+                "ix_event_groups_lookup",
+                "ix_event_groups_project_activity",
+            } <= group_indexes
+            member_indexes = {
+                row["indexname"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename = 'event_group_members'",
+                )
+            }
+            assert {
+                "uq_event_group_members_group_event",
+                "uq_event_group_members_event",
+            } <= member_indexes
+            run_indexes = {
+                row["indexname"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename = 'extraction_runs'",
+                )
+            }
+            assert "uq_extraction_runs_group_run_key" in run_indexes
+            outcome_indexes = {
+                row["indexname"]
+                for row in await _fetch_rows(
+                    conn,
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename = 'extraction_outcomes'",
+                )
+            }
+            assert {
+                "ix_extraction_outcomes_run_id",
+                "ix_extraction_outcomes_project_created",
+                "ix_extraction_outcomes_memory_id",
+            } <= outcome_indexes
+
             # --- Phase 1 data and relationships remain intact -------------
             current_phase1 = await _phase1_snapshot(database_url)
             assert current_phase1 == phase1_snapshot
@@ -964,6 +1093,196 @@ def test_processing_jobs_migration_downgrade_to_phase2(
                     await conn.scalar(text("SELECT COUNT(*) FROM processing_jobs"))
                     == 0
                 )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_check_recreated())
+
+
+def test_extraction_migration_downgrade_to_phase3(
+    migration_database_url: str,
+) -> None:
+    config = _alembic_config(migration_database_url)
+    alembic_command.upgrade(config, "head")
+
+    async def _insert_extraction_rows() -> str:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.begin() as conn:
+                project_id = await conn.scalar(
+                    text(
+                        "INSERT INTO projects (name, root_path) "
+                        "VALUES ('Extraction Migration', '/tmp/extraction-migration') "
+                        "RETURNING id::text"
+                    )
+                )
+                agent_id = await conn.scalar(
+                    text("SELECT id::text FROM agents WHERE name = 'claude'")
+                )
+                session_id = await conn.scalar(
+                    text(
+                        "INSERT INTO sessions (project_id, agent_id) "
+                        "VALUES (CAST(:project_id AS uuid), CAST(:agent_id AS uuid)) "
+                        "RETURNING id::text"
+                    ),
+                    {"project_id": project_id, "agent_id": agent_id},
+                )
+                event_id = await conn.scalar(
+                    text(
+                        """
+                        INSERT INTO events (
+                            event_id, project_id, session_id, agent_id,
+                            event_type, payload, timestamp
+                        )
+                        VALUES (
+                            'evt_extraction_migration', CAST(:project_id AS uuid),
+                            CAST(:session_id AS uuid), CAST(:agent_id AS uuid),
+                            'decision_recorded',
+                            CAST('{"decision": "Use PostgreSQL"}' AS jsonb),
+                            now()
+                        )
+                        RETURNING id::text
+                        """
+                    ),
+                    {
+                        "project_id": project_id,
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                    },
+                )
+                group_id = await conn.scalar(
+                    text(
+                        """
+                        INSERT INTO event_groups (
+                            project_id, session_id, agent_id, group_key,
+                            activity_type, event_count, first_event_at, last_event_at
+                        )
+                        VALUES (
+                            CAST(:project_id AS uuid), CAST(:session_id AS uuid),
+                            CAST(:agent_id AS uuid), 'key-1', 'decision', 1,
+                            now(), now()
+                        )
+                        RETURNING id::text
+                        """
+                    ),
+                    {
+                        "project_id": project_id,
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                    },
+                )
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO event_group_members (group_id, event_id, project_id)
+                        VALUES (
+                            CAST(:group_id AS uuid), CAST(:event_id AS uuid),
+                            CAST(:project_id AS uuid)
+                        )
+                        """
+                    ),
+                    {
+                        "group_id": group_id,
+                        "event_id": event_id,
+                        "project_id": project_id,
+                    },
+                )
+                run_id = await conn.scalar(
+                    text(
+                        """
+                        INSERT INTO extraction_runs (
+                            group_id, project_id, run_key, method, status,
+                            covered_event_count, created_count, started_at
+                        )
+                        VALUES (
+                            CAST(:group_id AS uuid), CAST(:project_id AS uuid),
+                            'run-key-1', 'deterministic', 'completed', 1, 0, now()
+                        )
+                        RETURNING id::text
+                        """
+                    ),
+                    {"group_id": group_id, "project_id": project_id},
+                )
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO extraction_outcomes (
+                            run_id, group_id, project_id, outcome, event_id
+                        )
+                        VALUES (
+                            CAST(:run_id AS uuid), CAST(:group_id AS uuid),
+                            CAST(:project_id AS uuid), 'rejected',
+                            CAST(:event_id AS uuid)
+                        )
+                        """
+                    ),
+                    {
+                        "run_id": run_id,
+                        "group_id": group_id,
+                        "project_id": project_id,
+                        "event_id": event_id,
+                    },
+                )
+                return project_id
+        finally:
+            await engine.dispose()
+
+    project_id = asyncio.run(_insert_extraction_rows())
+    alembic_command.downgrade(config, PHASE3_REVISION)
+
+    async def _check_removed() -> None:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.connect() as conn:
+                revision = await conn.scalar(
+                    text("SELECT version_num FROM alembic_version")
+                )
+                assert revision == PHASE3_REVISION
+                for table_name in (
+                    "event_groups",
+                    "event_group_members",
+                    "extraction_runs",
+                    "extraction_outcomes",
+                ):
+                    exists = await conn.scalar(
+                        text(f"SELECT to_regclass('public.{table_name}') IS NOT NULL")
+                    )
+                    assert exists is False, table_name
+                # Phase 3 state remains intact.
+                assert (
+                    await conn.scalar(
+                        text("SELECT to_regclass('public.processing_jobs') IS NOT NULL")
+                    )
+                    is True
+                )
+                assert (
+                    await conn.scalar(text("SELECT COUNT(*) FROM events"))
+                    == 1
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_check_removed())
+    alembic_command.upgrade(config, "head")
+
+    async def _check_recreated() -> None:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.connect() as conn:
+                revision = await conn.scalar(
+                    text("SELECT version_num FROM alembic_version")
+                )
+                assert revision == HEAD_REVISION
+                for table_name in (
+                    "event_groups",
+                    "event_group_members",
+                    "extraction_runs",
+                    "extraction_outcomes",
+                ):
+                    count = await conn.scalar(
+                        text(f"SELECT COUNT(*) FROM {table_name}")
+                    )
+                    assert count == 0, table_name
         finally:
             await engine.dispose()
 

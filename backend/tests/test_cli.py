@@ -208,14 +208,14 @@ def test_db_status_and_setup(
     status_result = runner.invoke(app, ["db", "status"])
     assert status_result.exit_code == 0, status_result.output
     assert "Database: connected" in status_result.output
-    assert "Schema: current (0003_phase2_processing_jobs)" in status_result.output
+    assert "Schema: current (0004_phase2_extraction)" in status_result.output
     assert "***" in status_result.output
     assert password not in status_result.output
 
     setup_result = runner.invoke(app, ["db", "setup"])
     assert setup_result.exit_code == 0, setup_result.output
     assert "Database is ready." in setup_result.output
-    assert "0003_phase2_processing_jobs (latest)" in setup_result.output
+    assert "0004_phase2_extraction (latest)" in setup_result.output
     assert password not in setup_result.output
 
     setup_again = runner.invoke(app, ["db", "setup"])
@@ -541,7 +541,7 @@ def test_project_init_list_status_and_git_root(
     assert status.exit_code == 0, status.output
     assert "Config: initialized" in status.output
     assert "Database: connected" in status.output
-    assert "Schema: current (0003_phase2_processing_jobs)" in status.output
+    assert "Schema: current (0004_phase2_extraction)" in status.output
     assert f"Current project: my-app ({project_id})" in status.output
     assert "Claude Code: not configured" in status.output
     assert "Claude Code hooks: not configured" in status.output

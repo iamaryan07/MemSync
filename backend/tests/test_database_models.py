@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.models import (
     Agent,
     Event,
+    EventGroup,
+    EventGroupMember,
+    ExtractionOutcome,
+    ExtractionRun,
     Memory,
     MemoryEvidence,
     MemoryLifecycleTransition,
@@ -33,6 +37,10 @@ EXPECTED_TABLES = {
     "memory_versions",
     "memory_relations",
     "processing_jobs",
+    "event_groups",
+    "event_group_members",
+    "extraction_runs",
+    "extraction_outcomes",
 }
 
 
@@ -658,3 +666,238 @@ async def test_processing_job_model_defaults_constraints_and_dedup(
         .where(ProcessingJob.project_id == project_id)
     )
     assert remaining_jobs == 0
+
+
+async def test_event_group_membership_run_and_outcome_models(
+    db_session: AsyncSession,
+) -> None:
+    project = await _create_project(db_session, "Extraction")
+    project_id = project.id
+    claude = await _get_agent(db_session, "claude")
+    claude_id = claude.id
+    session_row = Session(project_id=project_id, agent_id=claude_id)
+    db_session.add(session_row)
+    await db_session.commit()
+    session_row_id = session_row.id
+
+    event_timestamp = datetime.now(timezone.utc)
+    event = Event(
+        event_id="evt_group_model_1",
+        project_id=project_id,
+        session_id=session_row_id,
+        agent_id=claude_id,
+        event_type="decision_recorded",
+        payload={"decision": "Use PostgreSQL"},
+        timestamp=event_timestamp,
+    )
+    db_session.add(event)
+    await db_session.commit()
+    event_id = event.id
+
+    group = EventGroup(
+        project_id=project_id,
+        session_id=session_row_id,
+        agent_id=claude_id,
+        group_key="key-1",
+        activity_type="decision",
+        event_count=1,
+        first_event_at=event_timestamp,
+        last_event_at=event_timestamp,
+    )
+    db_session.add(group)
+    await db_session.commit()
+    group_id = group.id
+    assert group.event_count == 1
+
+    # Group keys are unique per project but reusable across projects.
+    db_session.add(
+        EventGroup(
+            project_id=project_id,
+            group_key="key-1",
+            activity_type="decision",
+            first_event_at=event_timestamp,
+            last_event_at=event_timestamp,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+    other_project = await _create_project(db_session, "ExtractionOther")
+    other_project_id = other_project.id
+    db_session.add(
+        EventGroup(
+            project_id=other_project_id,
+            group_key="key-1",
+            activity_type="decision",
+            first_event_at=event_timestamp,
+            last_event_at=event_timestamp,
+        )
+    )
+    await db_session.commit()
+
+    # One event belongs to at most one group; membership is unique per group.
+    db_session.add(
+        EventGroupMember(group_id=group_id, event_id=event_id, project_id=project_id)
+    )
+    await db_session.commit()
+    db_session.add(
+        EventGroupMember(group_id=group_id, event_id=event_id, project_id=project_id)
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    second_event = Event(
+        event_id="evt_group_model_2",
+        project_id=project_id,
+        agent_id=claude_id,
+        event_type="task_started",
+        payload={},
+        timestamp=event_timestamp,
+    )
+    db_session.add(second_event)
+    await db_session.commit()
+    second_event_id = second_event.id
+
+    # A different event may join the same group...
+    db_session.add(
+        EventGroupMember(
+            group_id=group_id, event_id=second_event_id, project_id=project_id
+        )
+    )
+    await db_session.commit()
+
+    # ...but one event can never belong to two groups.
+    second_group = EventGroup(
+        project_id=project_id,
+        group_key="key-2",
+        activity_type="decision",
+        first_event_at=event_timestamp,
+        last_event_at=event_timestamp,
+    )
+    db_session.add(second_group)
+    await db_session.commit()
+    second_group_id = second_group.id
+    db_session.add(
+        EventGroupMember(
+            group_id=second_group_id, event_id=event_id, project_id=project_id
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    # Extraction runs are idempotent per (group, run_key).
+    run = ExtractionRun(
+        group_id=group_id,
+        project_id=project_id,
+        run_key="run-key-1",
+        status="completed",
+        covered_event_count=2,
+        started_at=event_timestamp,
+        finished_at=event_timestamp,
+    )
+    db_session.add(run)
+    await db_session.commit()
+    run_id = run.id
+    db_session.add(
+        ExtractionRun(
+            group_id=group_id,
+            project_id=project_id,
+            run_key="run-key-1",
+            status="failed",
+            started_at=event_timestamp,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    memory = Memory(
+        project_id=project_id,
+        title="Decision",
+        content="Use PostgreSQL",
+        memory_type="decision",
+    )
+    db_session.add(memory)
+    await db_session.commit()
+    memory_id = memory.id
+
+    outcome = ExtractionOutcome(
+        run_id=run_id,
+        group_id=group_id,
+        project_id=project_id,
+        outcome="memory_created",
+        memory_id=memory_id,
+        event_id=event_id,
+        title="Decision: Use PostgreSQL",
+        category="semantic",
+        memory_type="decision",
+        confidence=0.9,
+        outcome_metadata={"auto_activated": False},
+    )
+    db_session.add(outcome)
+    await db_session.commit()
+    await db_session.refresh(outcome)
+    assert outcome.outcome_metadata == {"auto_activated": False}
+
+    invalid_rows = [
+        ExtractionRun(
+            group_id=group_id,
+            project_id=project_id,
+            run_key="bad-method",
+            method="heuristic",
+            status="completed",
+            started_at=event_timestamp,
+        ),
+        ExtractionRun(
+            group_id=group_id,
+            project_id=project_id,
+            run_key="bad-status",
+            status="queued",
+            started_at=event_timestamp,
+        ),
+        ExtractionRun(
+            group_id=group_id,
+            project_id=project_id,
+            run_key="bad-count",
+            status="completed",
+            created_count=-1,
+            started_at=event_timestamp,
+        ),
+        ExtractionRun(
+            group_id=group_id,
+            project_id=project_id,
+            run_key="bad-error",
+            status="failed",
+            error="x" * 2001,
+            started_at=event_timestamp,
+        ),
+        ExtractionOutcome(
+            run_id=run_id,
+            group_id=group_id,
+            project_id=project_id,
+            outcome="activated",
+        ),
+    ]
+    for invalid_row in invalid_rows:
+        db_session.add(invalid_row)
+        with pytest.raises(IntegrityError):
+            await db_session.commit()
+        await db_session.rollback()
+
+    # Deleting the project cascades groups, membership, runs and outcomes
+    # (the other project's reusable group key is untouched).
+    await db_session.execute(delete(Project).where(Project.id == project_id))
+    await db_session.commit()
+    for model in (EventGroup, EventGroupMember, ExtractionRun, ExtractionOutcome):
+        remaining = await db_session.scalar(
+            select(func.count()).select_from(model).where(model.project_id == project_id)
+        )
+        assert remaining == 0, f"{model.__name__} rows survived project deletion"
+    other_group_count = await db_session.scalar(
+        select(func.count())
+        .select_from(EventGroup)
+        .where(EventGroup.project_id == other_project_id)
+    )
+    assert other_group_count == 1

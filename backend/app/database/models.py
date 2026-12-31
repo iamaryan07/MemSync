@@ -15,6 +15,8 @@ Phase 2 additions:
 - memory_lifecycle_transitions: audit trail of lifecycle/deletion actions.
 - Full-text search vector on memories.
 - processing_jobs: durable PostgreSQL-backed processing job/outbox state.
+- event_groups/event_group_members: deterministic activity grouping of events.
+- extraction_runs/extraction_outcomes: idempotent extraction run bookkeeping.
 """
 
 from __future__ import annotations
@@ -714,3 +716,258 @@ class ProcessingJob(Base):
     )
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
+
+
+class EventGroup(Base):
+    """A deterministic development-activity group of related events.
+
+    Events are bucketed per project, session and activity type; events in the
+    same bucket whose timestamps stay inside the configurable grouping window
+    join the same group. ``group_key`` is a deterministic hash so group creation
+    is idempotent and race-safe.
+    """
+
+    __tablename__ = "event_groups"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "group_key",
+            name="uq_event_groups_project_group_key",
+        ),
+        Index(
+            "ix_event_groups_lookup",
+            "project_id",
+            "session_id",
+            "activity_type",
+            "last_event_at",
+        ),
+        Index(
+            "ix_event_groups_project_activity",
+            "project_id",
+            "activity_type",
+            "last_event_at",
+        ),
+        CheckConstraint("event_count >= 0", name="event_count_non_negative"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    group_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    activity_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    event_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    first_event_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_event_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
+
+    project: Mapped[Project] = relationship()
+    session: Mapped[Session | None] = relationship()
+    agent: Mapped[Agent | None] = relationship()
+    members: Mapped[list[EventGroupMember]] = relationship(
+        back_populates="group",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class EventGroupMember(Base):
+    """Membership of one event in exactly one deterministic event group."""
+
+    __tablename__ = "event_group_members"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id",
+            "event_id",
+            name="uq_event_group_members_group_event",
+        ),
+        # One event belongs to at most one group (deterministic grouping).
+        UniqueConstraint("event_id", name="uq_event_group_members_event"),
+        Index("ix_event_group_members_group_id", "group_id"),
+        Index("ix_event_group_members_project_id", "project_id"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("event_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("events.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = _created_at()
+
+    group: Mapped[EventGroup] = relationship(back_populates="members")
+    event: Mapped[Event] = relationship()
+
+
+class ExtractionRun(Base):
+    """One idempotent extraction pass over an event group.
+
+    ``run_key`` deterministically fingerprints the group's event set and the
+    extraction method, so reprocessing an unchanged group short-circuits
+    instead of duplicating memories or provenance.
+    """
+
+    __tablename__ = "extraction_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id", "run_key", name="uq_extraction_runs_group_run_key"
+        ),
+        CheckConstraint("method IN ('deterministic', 'llm')", name="method_valid"),
+        CheckConstraint("status IN ('completed', 'failed')", name="status_valid"),
+        CheckConstraint(
+            "covered_event_count >= 0", name="covered_event_count_non_negative"
+        ),
+        CheckConstraint("created_count >= 0", name="created_count_non_negative"),
+        CheckConstraint("duplicate_count >= 0", name="duplicate_count_non_negative"),
+        CheckConstraint("rejected_count >= 0", name="rejected_count_non_negative"),
+        CheckConstraint("skipped_count >= 0", name="skipped_count_non_negative"),
+        CheckConstraint(
+            "error IS NULL OR char_length(error) <= 2000",
+            name="error_bounded",
+        ),
+        Index("ix_extraction_runs_project_created", "project_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("event_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    method: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="deterministic",
+        server_default=text("'deterministic'"),
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    covered_event_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    created_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    duplicate_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    rejected_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    skipped_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
+
+    group: Mapped[EventGroup] = relationship()
+    outcomes: Mapped[list[ExtractionOutcome]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class ExtractionOutcome(Base):
+    """Per-candidate outcome of one extraction run.
+
+    Records why each considered event became a memory candidate, a duplicate
+    or a rejection so extraction decisions stay auditable.
+    """
+
+    __tablename__ = "extraction_outcomes"
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('memory_created', 'duplicate', 'rejected')",
+            name="outcome_valid",
+        ),
+        Index("ix_extraction_outcomes_run_id", "run_id"),
+        Index("ix_extraction_outcomes_project_created", "project_id", "created_at"),
+        Index("ix_extraction_outcomes_memory_id", "memory_id"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("extraction_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("event_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    outcome: Mapped[str] = mapped_column(String(30), nullable=False)
+    memory_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("memories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    category: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    memory_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Double, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    outcome_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    created_at: Mapped[datetime] = _created_at()
+
+    run: Mapped[ExtractionRun] = relationship(back_populates="outcomes")
+    memory: Mapped[Memory | None] = relationship()
+    event: Mapped[Event | None] = relationship()

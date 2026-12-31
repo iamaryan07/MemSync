@@ -17,8 +17,8 @@ telemetry or frontend are required.
 
 - **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
   with a persistent Docker volume. Schema managed by Alembic (Phase 1 baseline
-  plus Phase 2 migrations `0002_phase2_memory_schema` and
-  `0003_phase2_processing_jobs`).
+  plus Phase 2 migrations `0002_phase2_memory_schema`,
+  `0003_phase2_processing_jobs` and `0004_phase2_extraction`).
 - **Universal event system** with validation, normalization, project/session
   association, race-safe duplicate prevention (`event_id` unique) and secret
   redaction before persistence.
@@ -86,10 +86,27 @@ bounded retries with exponential backoff, token-checked completion/failure and
 stale-lease recovery. No external queue is required. See
 `docs/phase2/milestone-5-durable-processing.md`.
 
-The extraction and activation policy, automatic extraction triggers, LLM and
-embedding providers, hybrid retrieval, context assembly, conflict resolution,
-consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
-remain upcoming Phase 2 milestones.
+Milestone 6 adds deterministic event grouping and extraction in migration
+`0004_phase2_extraction` and
+`backend/app/services/extraction_service.py`. Recorded events are bucketed by
+project/session/activity within a configurable time window, linked through
+`event_group_members`, and processed into candidate memories using no LLM:
+decisions become semantic, resolved errors become episodic bugfixes and
+completed tasks become working memories, backed by `memory_evidence` rows.
+Grouping and durable `extract_events` job enqueueing happen transactionally
+with event recording; after commit a failure-isolated inline trigger processes
+at most one pending job. Extraction is idempotent per group/event set via
+`extraction_runs`/`extraction_outcomes`, rejects missing evidence and
+project-mismatched membership, suppresses duplicates and redacts before
+persistence. Extracted candidates stay `candidate` by default while explicit
+saves remain `active`; optional evidence-based deterministic auto-activation
+(`MEMSYNC_AUTO_ACTIVATE_DETERMINISTIC`, `MEMSYNC_AUTO_ACTIVATE_MIN_CONFIDENCE`)
+never activates on LLM confidence alone. See
+`docs/phase2/milestone-6-deterministic-extraction.md`.
+
+LLM and embedding providers, hybrid retrieval, context assembly, conflict
+resolution, consolidation, expanded MCP/CLI interfaces, instruction and hook
+enhancements remain upcoming Phase 2 milestones.
 
 ## Stack
 
@@ -343,6 +360,27 @@ workflows:
 - Partial unique deduplication indexes scoped per project (and a separate
   global index for jobs without a project), so keys are idempotent without
   leaking across projects and jobs without keys can repeat.
+
+`0004_phase2_extraction` adds deterministic grouping and extraction
+bookkeeping:
+
+- `event_groups` — project/session/activity buckets with a deterministic
+  `group_key` unique per project, `event_count`, `first_event_at`,
+  `last_event_at` and lookup indexes.
+- `event_group_members` — one group per event (unique `event_id`) and unique
+  `(group_id, event_id)` membership, cascading with groups/events/projects.
+- `extraction_runs` — idempotent passes per `(group_id, run_key)` recording
+  method (`deterministic`/`llm`), completion/failure status, covered/created/
+  duplicate/rejected/skipped counts, timestamps and a bounded error.
+- `extraction_outcomes` — per-candidate `memory_created`/`duplicate`/`rejected`
+  diagnostics with optional memory/event links, classification, confidence,
+  reason and JSONB metadata.
+
+Milestone 6 populates these tables from `event_service.record_event`
+(transactional grouping and `extract_events` job enqueue inside a savepoint,
+then a failure-isolated post-commit inline trigger) and processes them through
+`extraction_service.process_group` / `process_pending_jobs` using the durable
+job primitives. No LLM or embedding provider is required.
 
 ### Universal events and privacy
 
@@ -687,9 +725,12 @@ the rest of the HTTP API, admin endpoints have no authentication layer and must
 stay on the local loopback interface unless protected externally. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
 
-Milestone 5 adds no new HTTP, MCP or CLI endpoints; durable processing jobs are
-managed through the service layer and inspected in PostgreSQL/tests until later
-extraction and worker-interface milestones.
+Milestones 5 and 6 add no new HTTP, MCP or CLI endpoints; durable processing
+jobs, event groups, extraction runs and outcomes are managed through the
+service layer and inspected in PostgreSQL/tests until later worker-interface
+milestones. Recording an event now enqueues extraction work and triggers
+lightweight deterministic processing after commit; failures never block event
+recording.
 
 `POST /events` returns `201` with `{"event": ..., "created": true}` on first
 insert and `200` with `created: false` for an idempotent duplicate; reuse of an
@@ -712,11 +753,12 @@ It is recreated and migrated once per pytest session; override the target with
 `backend/tests/test_migration_phase2.py` additionally creates a dedicated
 temporary `memsync_migration_test` database, upgrades a populated
 `0001_initial_schema` database to head, verifies preserved rows/relationships,
-backfilled classification/provenance, full-text search and the
-`processing_jobs` schema, then downgrades and re-upgrades. It also verifies the
-`0002`↔`0003` migration round-trip. See
-`docs/phase2/milestone-2-schema-foundation.md` and
-`docs/phase2/milestone-5-durable-processing.md`.
+backfilled classification/provenance, full-text search, the `processing_jobs`
+schema and the `0004` grouping/extraction schema, then downgrades and
+re-upgrades. It also verifies the `0002`↔`0003` and `0003`↔`0004` migration
+round-trips. See `docs/phase2/milestone-2-schema-foundation.md`,
+`docs/phase2/milestone-5-durable-processing.md` and
+`docs/phase2/milestone-6-deterministic-extraction.md`.
 
 `backend/tests/test_lifecycle_service.py` and
 `backend/tests/test_lifecycle_api.py` cover lifecycle transitions, version and
@@ -739,6 +781,15 @@ original event transaction, concurrent worker exclusion, retry/failure policy,
 error redaction, stale-lease recovery, token fencing, restart persistence and
 idempotent retries against real PostgreSQL. See
 `docs/phase2/milestone-5-durable-processing.md`.
+
+`backend/tests/test_extraction_service.py` covers deterministic grouping by
+project/session/activity/window, working/semantic/episodic classification,
+provider-free extraction, idempotent reprocessing and duplicate suppression,
+candidate vs explicit-active behavior, evidence-based auto-activation (with
+the LLM guard), missing-evidence and project-mismatch rejection, redaction
+before persistence, transactional group/job enqueue, event-recording survival
+across extraction failures and worker failure handling against real
+PostgreSQL. See `docs/phase2/milestone-6-deterministic-extraction.md`.
 
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
@@ -782,13 +833,16 @@ honestly:
   and lifecycle transitions, policy expiration, soft deletion, retention
   inspection and administrative purge are available through the lifecycle
   service and HTTP API. Durable PostgreSQL-backed job/outbox state and worker
-  primitives are available through `processing_job_service`, but no background
-  worker or scheduler triggers extraction automatically yet. Automatic
-  extraction and activation policy, LLM/embedding providers, hybrid retrieval,
-  conflict resolution, consolidation, layered context assembly and expanded
-  MCP/CLI administration are delivered by later Phase 2 milestones. Search
-  remains deterministic literal term matching for now, and embeddings are
-  stored only if explicitly supplied and are not generated.
+  primitives are available through `processing_job_service`; deterministic
+  extraction groups events, enqueues durable jobs transactionally and processes
+  at most one pending job per recorded event through a failure-isolated inline
+  trigger after commit. There is still no long-running background worker or
+  scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs. LLM and
+  embedding providers, hybrid retrieval, conflict resolution, consolidation,
+  layered context assembly and expanded MCP/CLI administration are delivered by
+  later Phase 2 milestones. Search remains deterministic literal term matching
+  for now, and embeddings are stored only if explicitly supplied and are not
+  generated.
 - Expiration and retention sweeps are not run by a background scheduler yet;
   invoke the lifecycle service or admin endpoints when running maintenance.
   Semantic expiration is disabled by default. Purge is explicit and irreversible

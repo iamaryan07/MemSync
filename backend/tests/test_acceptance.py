@@ -794,7 +794,7 @@ def test_acceptance_6_cli_init_db_project_connect_status_and_doctor(
     db_status = runner.invoke(cli_app, ["db", "status"])
     assert db_status.exit_code == 0, db_status.output
     assert "Database: connected" in db_status.output
-    assert "Schema: current (0003_phase2_processing_jobs)" in db_status.output
+    assert "Schema: current (0004_phase2_extraction)" in db_status.output
 
     repo = tmp_path / "cli-project"
     repo.mkdir()
@@ -827,7 +827,7 @@ def test_acceptance_6_cli_init_db_project_connect_status_and_doctor(
     assert status.exit_code == 0, status.output
     assert "Config: initialized" in status.output
     assert "Database: connected" in status.output
-    assert "Schema: current (0003_phase2_processing_jobs)" in status.output
+    assert "Schema: current (0004_phase2_extraction)" in status.output
     assert f"Current project: cli-project ({project_id})" in status.output
     assert "Claude Code: configured in" in status.output
     assert "Claude Code hooks: configured in" in status.output

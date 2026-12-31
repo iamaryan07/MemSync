@@ -13,9 +13,11 @@ from sqlalchemy.orm import joinedload
 
 from app.core.exceptions import ConflictError, InvalidDataError, NotFoundError
 from app.core.logging import get_logger
-from app.core.redaction import redact_data
+from app.core.redaction import redact_data, redact_text
 from app.database.models import Event
 from app.schemas.event import EventCreate, EventType
+from app.schemas.processing_job import ProcessingJobCreate
+from app.services import extraction_service, processing_job_service
 from app.services.agent_service import get_agent_by_name
 from app.services.project_service import get_project
 from app.services.session_service import get_session
@@ -42,6 +44,12 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
     Returns ``(event, created)`` where ``created`` is False when an event with
     the same ``event_id`` already exists for the same project (idempotent
     duplicate). Duplicate prevention is race-safe via ``ON CONFLICT DO NOTHING``.
+
+    Newly created events are also assigned to a deterministic activity group
+    and an ``extract_events`` processing job is enqueued transactionally with
+    the event; after commit, at most one pending extraction job is processed
+    inline through a failure-isolated path. Grouping, enqueueing and
+    extraction failures never fail the event-recording operation.
 
     Raises:
     - NotFoundError: unknown project, agent or session.
@@ -85,7 +93,8 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
 
     if inserted_id is None:
         # Duplicate event_id: return the existing event only if it belongs to
-        # the same project; never leak another project's event.
+        # the same project; never leak another project's event. Duplicates are
+        # idempotent: no new group membership, job or extraction work happens.
         existing = await session.scalar(
             _event_query().where(Event.event_id == data.event_id)
         )
@@ -101,7 +110,57 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
         logger.debug("Duplicate event ignored: %s", data.event_id)
         return existing, False
 
+    # Assign the new event to a deterministic activity group and enqueue the
+    # extraction job transactionally with the event. This runs in a savepoint:
+    # grouping/enqueue failures roll back only the extraction bookkeeping and
+    # never fail the event-recording operation itself.
+    try:
+        async with session.begin_nested():
+            group, _ = await extraction_service.assign_event_to_group(
+                session,
+                event_id=inserted_id,
+                project_id=project_id,
+                session_id=data.session_id,
+                agent_id=agent_id,
+                event_type=data.event_type,
+                timestamp=data.timestamp,
+            )
+            await processing_job_service.enqueue_job(
+                session,
+                ProcessingJobCreate(
+                    project_id=project_id,
+                    job_type=extraction_service.EXTRACTION_JOB_TYPE,
+                    payload={
+                        "group_id": str(group.id),
+                        "event_id": str(inserted_id),
+                        "activity_type": group.activity_type,
+                    },
+                    deduplication_key=f"group:{group.id}:{group.event_count}",
+                ),
+                commit=False,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Extraction enqueue failed for event %s (event still recorded): %s",
+            data.event_id,
+            redact_text(str(exc))[:300],
+        )
+
     await session.commit()
+
+    # Lightweight deterministic processing after commit, through a strictly
+    # failure-isolated path: any extraction/job failure is swallowed here and
+    # the durable job guarantees later retries.
+    try:
+        await extraction_service.run_inline_extraction(
+            session, project_id=project_id
+        )
+    except Exception:  # pragma: no cover - run_inline_extraction isolates itself
+        logger.warning(
+            "Inline extraction trigger failed for event %s (job remains durable).",
+            data.event_id,
+        )
+
     stored = await get_event(session, inserted_id)
     logger.info(
         "Recorded event %s (%s) for project %s",
