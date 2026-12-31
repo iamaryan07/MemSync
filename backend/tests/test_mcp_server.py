@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import REPO_ROOT
 from app.core.exceptions import ConfigurationError
 from app.database.models import Project
-from app.mcp_server.server import create_mcp_server
+from app.mcp_server.server import TOOL_NAMES, create_mcp_server
 from app.schemas.project import ProjectCreate
 from app.schemas.session import SessionCreate
 from app.services import project_service, session_service
@@ -63,13 +63,15 @@ async def _create_project(
     )
 
 
-async def test_mcp_lists_exactly_five_tools_with_schemas(db_session: AsyncSession) -> None:
+async def test_mcp_lists_core_and_management_tools_with_schemas(db_session: AsyncSession) -> None:
     server = _server_for(db_session)
     async with Client(server) as client:
         listed = await client.list_tools()
 
     tools = listed.tools
-    assert [tool.name for tool in tools] == EXPECTED_TOOLS
+    # The original five stay first; Phase 2 tools are additive.
+    assert [tool.name for tool in tools][:5] == EXPECTED_TOOLS
+    assert [tool.name for tool in tools] == list(TOOL_NAMES)
     by_name = {tool.name: tool for tool in tools}
     for tool in tools:
         assert tool.description
@@ -662,7 +664,7 @@ async def test_mcp_stdio_server_subprocess_protocol(test_database_url: str) -> N
     )
     async with Client(params, read_timeout_seconds=20) as client:
         listed = await client.list_tools()
-        assert [tool.name for tool in listed.tools] == EXPECTED_TOOLS
+        assert [tool.name for tool in listed.tools] == list(TOOL_NAMES)
 
         missing = await client.call_tool(
             "get_project_context", {"project_id": str(uuid.uuid4())}

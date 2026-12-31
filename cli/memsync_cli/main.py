@@ -292,7 +292,7 @@ def connect_claude_command() -> None:
     if state.spec is not None:
         command = " ".join([state.spec.command, *state.spec.args])
         typer.echo(f"  Command: {command}")
-    typer.echo("  Verified: MCP handshake succeeded and all 5 MemSync tools are exposed.")
+    typer.echo("  Verified: MCP handshake succeeded and all required MemSync tools are exposed.")
     typer.secho("Claude Code hooks written and verified.", fg=typer.colors.GREEN)
     typer.echo(f"  Hooks file: {hook_state.config_path}")
     typer.echo(
@@ -322,7 +322,7 @@ def connect_codex_command() -> None:
     if state.spec is not None:
         command = " ".join([state.spec.command, *state.spec.args])
         typer.echo(f"  Command: {command}")
-    typer.echo("  Verified: MCP handshake succeeded and all 5 MemSync tools are exposed.")
+    typer.echo("  Verified: MCP handshake succeeded and all required MemSync tools are exposed.")
     typer.secho("Codex hooks written and verified.", fg=typer.colors.GREEN)
     typer.echo(f"  Hooks file: {hook_state.config_path}")
     typer.echo(
@@ -588,7 +588,7 @@ def doctor() -> None:
     except MemSyncError as exc:
         report("FAIL", "MCP server", str(exc))
     else:
-        report("OK", "MCP server", f"{launch_command} (handshake + 5 tools verified)")
+        report("OK", "MCP server", f"{launch_command} (handshake + required tools verified)")
 
     # Agent integrations --------------------------------------------------
     for label, state, connect_command in (
@@ -617,7 +617,7 @@ def doctor() -> None:
                 report(
                     "OK",
                     label,
-                    f"{state.config_path} (MCP handshake + 5 tools verified)",
+                    f"{state.config_path} (MCP handshake + required tools verified)",
                 )
 
     # Agent hooks ---------------------------------------------------------

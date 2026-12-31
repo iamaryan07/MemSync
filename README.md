@@ -27,9 +27,10 @@ telemetry or frontend are required.
   bounded project context, with provenance and version history.
 - **FastAPI REST API** (optional for basic usage) with consistent error mapping
   and credential-free error responses.
-- **MCP server** over stdio exposing exactly five service-backed tools:
-  `get_project_context`, `search_memory`, `save_memory`, `record_event`,
-  `get_recent_activity`.
+- **MCP server** over stdio with five stable core tools
+  (`get_project_context`, `search_memory`, `save_memory`, `record_event`,
+  `get_recent_activity`) plus the additive Phase 2 tools listed under
+  [MCP server](#mcp-server).
 - **Typer CLI** for initialization, database setup/status, project registration,
   agent connection/verification, status and diagnostics.
 - **Claude Code and Codex integrations**: verified user-scope MCP server
@@ -149,7 +150,7 @@ Extraction checks new candidates, and explicit saves and updates check the
 written memory, after committing. Two contradicting explicit saves are therefore
 both marked `disputed` and leave default search and context. Deleting, expiring,
 superseding or activating one side dismisses the conflict and restores the
-other. There is no HTTP, MCP or CLI surface for resolving conflicts yet. See
+other. Conflicts are resolved over HTTP or MCP (Milestone 13). See
 `docs/phase2/milestone-8-deduplication-conflicts.md`.
 
 Milestone 9 adds non-destructive memory consolidation in
@@ -159,7 +160,7 @@ time period are merged, never merely similar ones. A new memory receives the
 union of the evidence and `consolidated_from` links; the originals are kept as
 `superseded`. Expected versions and row locks protect concurrent merges, and
 the project memory revision is bumped in the same transaction. It runs only
-when called; there is no HTTP, MCP or CLI surface yet. See
+when called (over HTTP or MCP since Milestone 13). See
 `docs/phase2/milestone-9-consolidation.md`.
 
 Milestone 10 replaces literal-only search with hybrid retrieval, without a
@@ -187,7 +188,13 @@ inject it. `get_project_context` keeps its response shape and now selects
 memories through the retrieval engine. No schema change. See
 `docs/phase2/milestone-12-context-assembly.md`.
 
-Expanded MCP/API/CLI interfaces, instruction and hook enhancements remain
+Milestone 13 exposes assembled context, hybrid search, memory provenance,
+processing state, conflicts, consolidation and retention state through both
+HTTP and MCP, using the same services. The five original MCP tools are
+unchanged. No schema change. See
+`docs/phase2/milestone-13-api-mcp-extensions.md`.
+
+CLI administration, instruction templates and hook enhancements remain
 upcoming Phase 2 milestones.
 
 ## Stack
@@ -270,13 +277,13 @@ data).
 | `memsync connect codex` | Write and verify the Codex user-scope MCP server entry and hook entries, and print the Codex `/hooks` trust reminder. |
 | `memsync status` | Show local config, database/schema, project counts, current-directory project, and Claude/Codex integration summaries. |
 | `memsync jobs process` | Process queued extraction jobs, including optional LLM extraction (`--limit`, default 20). |
-| `memsync doctor` | Run diagnostics for config, environment file, database connection/schema, MCP stdio handshake + 5 tools, agent MCP configs and agent hook commands. |
+| `memsync doctor` | Run diagnostics for config, environment file, database connection/schema, MCP stdio handshake + required tools, agent MCP configs and agent hook commands. |
 | `memsync version` | Print the CLI version. |
 
 Connection commands never claim success unless verification actually succeeds:
 `connect` writes the configuration atomically (mode `0600`), starts the
-configured MCP server over stdio and checks the handshake plus exact five-tool
-list, and runs each hook command with `--self-test`. Unrelated existing
+configured MCP server over stdio and checks the handshake and that every required tool is
+exposed (extra tools are allowed), and runs each hook command with `--self-test`. Unrelated existing
 configuration is preserved, existing MemSync entries are replaced
 idempotently, and the previous file contents are restored if verification
 fails. Failures print clear, credential-free messages without tracebacks.
@@ -524,6 +531,24 @@ stdio and is intentionally separate from the FastAPI HTTP server.
 | `save_memory` | `project_id`, `title`, `content` (required); optional `memory_type` (default `note`), `source_agent`, `source_event_id` | Full memory object with provenance; secrets redacted |
 | `record_event` | `project_id`, `agent`, `event_type` (required); optional `payload`, `event_id`, `session_id`, `timestamp` | `{event, created}`; duplicate `event_id` in the same project returns the original event with `created: false` |
 | `get_recent_activity` | `project_id` (required); optional `limit` 1–500 (default 20), `event_type`, `agent`, `session_id` | `{project_id, count, events}` newest first |
+
+Milestone 13 adds these tools; all take `project_id` and only reach that
+project's data:
+
+| Tool | Purpose |
+|---|---|
+| `get_assembled_context` | Layered context within a hard token budget (`query`, `token_budget`, `max_chars`) |
+| `hybrid_search` | Ranked, filtered, paginated retrieval with scores; active memories unless `statuses` says otherwise |
+| `get_memory_details` | Memory with evidence, versions, lifecycle history and conflicts |
+| `update_memory` | Versioned update with optional `expected_version` |
+| `set_memory_status` | Validated, audited lifecycle transition |
+| `get_processing_status` | Extraction job counts and recent jobs |
+| `process_pending_extraction` | One bounded worker pass; LLM jobs only with `include_llm` |
+| `detect_conflicts`, `list_conflicts`, `get_conflict`, `resolve_conflict` | Conflict detection, inspection and resolution |
+| `find_consolidation_candidates`, `consolidate_memories` | Non-destructive consolidation |
+| `get_retention_status` | Deleted-memory identifiers and purge dates, never content |
+
+Deletion and permanent purge are not exposed to agents.
 
 All tools require an existing registered project UUID. Tool failures are
 returned as structured MCP tool errors with readable, secret-free messages.
@@ -837,10 +862,22 @@ the rest of the HTTP API, admin endpoints have no authentication layer and must
 stay on the local loopback interface unless protected externally. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
 
-Milestones 5–7 add no new HTTP, MCP or CLI endpoints; durable processing
-jobs, event groups and extraction runs/outcomes are managed through the service
-layer and inspected in PostgreSQL/tests until later milestones; queued jobs can
-be run with `memsync jobs process`. Recording an event now enqueues extraction
+Milestone 13 adds, under `/projects/{project_id}`:
+
+- `GET /context/assembled` (`q`, `token_budget`, `max_chars`)
+- `GET /memories/retrieve` — hybrid search with scores, filters (`status`,
+  `memory_type`, `category`, `source_agent`, importance/confidence, dates,
+  `related_to`) and `limit`/`offset`
+- `GET /memories/{memory_id}/details`
+- `GET /processing`, `POST /processing/run`
+- `POST /conflicts/detect`, `GET /conflicts`, `GET /conflicts/{conflict_id}`,
+  `POST /conflicts/{conflict_id}/resolve`
+- `GET /consolidation/candidates`, `POST /consolidation`,
+  `POST /consolidation/run`
+- `GET /retention`
+
+Event groups and extraction runs/outcomes are still inspected only in
+PostgreSQL. Queued jobs can also be run with `memsync jobs process`. Recording an event now enqueues extraction
 work, optionally enqueues an isolated durable LLM job when a provider is
 configured, and triggers lightweight deterministic processing after commit;
 provider/enqueue failures never block event recording.
@@ -987,11 +1024,9 @@ honestly:
   inline hook never claims, and `extraction_service.process_pending_llm_jobs`
   must be driven explicitly (provider failures/invalid output fall back to
   deterministic processing). There is still no long-running background worker
-  or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs or LLM
-  jobs. Automated tests use a deterministic test provider and mocked transport
-  rather than a live Ollama server. Assembled context has no HTTP/MCP/CLI
-  surface yet; expanded MCP/CLI administration (including conflict inspection/resolution) is
-  delivered by later Phase 2 milestones. Embeddings are generated only with a
+  or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs. Automated tests use a deterministic test provider and mocked transport
+  rather than a live Ollama server. CLI administration (including context and
+  conflict inspection) is delivered by a later Phase 2 milestone. Embeddings are generated only with a
   configured provider, only on explicit create/update or through
   `embedding_service.embed_pending_memories`, which nothing schedules yet.
   Keyword matching is English-stemmed. LLM duplicate
@@ -1038,7 +1073,7 @@ MemSync/
 │   │   ├── core/                    # config, logging, redaction, exceptions
 │   │   ├── database/                # async engine, models, Alembic migrations
 │   │   ├── integrations/            # verified Claude/Codex MCP + hook config writers
-│   │   ├── mcp_server/              # standalone stdio MCP server (5 tools)
+│   │   ├── mcp_server/              # standalone stdio MCP server
 │   │   ├── providers/               # optional provider-independent LLM interfaces (Ollama, OpenAI-compatible, deterministic test)
 │   │   ├── schemas/                 # Pydantic request/response models
 │   │   └── services/                # project/session/event/memory/extraction business logic

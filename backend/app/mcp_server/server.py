@@ -9,44 +9,42 @@ to the service layer and runs in its own database session/transaction.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timezone
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field, ValidationError
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import __version__
-from app.core.exceptions import (
-    DATABASE_EXCEPTIONS,
-    ConfigurationError,
-    ConflictError,
-    InvalidDataError,
-    NotFoundError,
-)
-from app.core.logging import get_logger, setup_logging
+from app.core.logging import setup_logging
 from app.database.connection import session_scope
+from app.mcp_server.errors import translated_tool_errors
+from app.mcp_server.management_tools import (
+    MANAGEMENT_TOOL_NAMES,
+    register_management_tools,
+)
 from app.mcp_server.models import MemorySearchResult, RecentActivityResult
 from app.schemas.context import ProjectContext
 from app.schemas.event import EventCreate, EventRead, EventRecordResponse, EventType
 from app.schemas.memory import MemoryCreate, MemoryRead, MemoryType
 from app.services import event_service, memory_service
 
-logger = get_logger(__name__)
-
 SessionScopeProvider = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
-#: The exact MCP tools exposed by MemSync, in registration order.
-TOOL_NAMES: tuple[str, ...] = (
+#: The original tools, whose contracts are stable.
+CORE_TOOL_NAMES: tuple[str, ...] = (
     "get_project_context",
     "search_memory",
     "save_memory",
     "record_event",
     "get_recent_activity",
 )
+
+#: Every tool MemSync requires a server to expose, in registration order.
+TOOL_NAMES: tuple[str, ...] = CORE_TOOL_NAMES + MANAGEMENT_TOOL_NAMES
 
 SERVER_INSTRUCTIONS = (
     "MemSync is a local-first shared memory engine for coding agents. All tools are "
@@ -58,46 +56,10 @@ SERVER_INSTRUCTIONS = (
 )
 
 
-@asynccontextmanager
-async def _translated_tool_errors() -> AsyncIterator[None]:
-    """Convert domain/infrastructure failures into clear MCP ``ToolError``s.
-
-    Anticipated failures reach the client as ``isError: true`` with a readable
-    message. Unexpected bugs are left to the SDK, which returns a generic error
-    to the client and logs the details locally.
-    """
-    try:
-        yield
-    except ToolError:
-        raise
-    except (NotFoundError, ConflictError, InvalidDataError) as exc:
-        raise ToolError(str(exc) or "Request failed.") from exc
-    except ValidationError as exc:
-        # Field locations and messages only: never echo submitted values.
-        details = "; ".join(
-            f"{'.'.join(str(part) for part in error.get('loc', ())) or 'input'}: "
-            f"{error.get('msg', 'Invalid value')}"
-            for error in exc.errors()
-        )
-        raise ToolError(f"Invalid input: {details}") from exc
-    except ConfigurationError as exc:
-        logger.error("MemSync configuration error during MCP tool call")
-        raise ToolError(
-            "MemSync is not configured correctly. Check the database configuration."
-        ) from exc
-    except DATABASE_EXCEPTIONS as exc:
-        logger.error(
-            "Database unavailable during MCP tool call (%s)", exc.__class__.__name__
-        )
-        raise ToolError(
-            "Database is unavailable. Check that PostgreSQL is running and migrated."
-        ) from exc
-
-
 def create_mcp_server(
     session_scope_provider: SessionScopeProvider = session_scope,
 ) -> MCPServer:
-    """Build the MemSync MCP server with its five tools registered.
+    """Build the MemSync MCP server with its tools registered.
 
     ``session_scope_provider`` yields async database sessions; tests inject a
     provider bound to the transactional test session.
@@ -125,7 +87,7 @@ def create_mcp_server(
         """Return bounded context for one project: project details, most
         relevant memories, recent events and project totals. Never includes other
         projects' data."""
-        async with _translated_tool_errors():
+        async with translated_tool_errors():
             async with session_scope_provider() as session:
                 return await memory_service.get_project_context(
                     session,
@@ -156,7 +118,7 @@ def create_mcp_server(
         """Search memories in one project. Every query word must match (literally
         or as a word stem); if embeddings are configured, semantically similar
         memories are included too. Results are ordered by relevance."""
-        async with _translated_tool_errors():
+        async with translated_tool_errors():
             async with session_scope_provider() as session:
                 memories = await memory_service.search_memory(
                     session,
@@ -185,7 +147,7 @@ def create_mcp_server(
         """Explicitly save a memory in a project. The memory is independent of
         the agent that created it; provenance (source agent and/or source event)
         is preserved and obvious secrets are redacted before storage."""
-        async with _translated_tool_errors():
+        async with translated_tool_errors():
             async with session_scope_provider() as session:
                 memory = await memory_service.create_memory(
                     session,
@@ -231,7 +193,7 @@ def create_mcp_server(
         """Record one useful universal project event (not raw terminal output).
         Duplicate event_ids are ignored idempotently; obvious secrets in the
         payload are redacted before persistence."""
-        async with _translated_tool_errors():
+        async with translated_tool_errors():
             data = EventCreate(
                 event_id=event_id or event_service.generate_event_id(),
                 project_id=project_id,
@@ -260,7 +222,7 @@ def create_mcp_server(
     ) -> RecentActivityResult:
         """Return the most recent stored events for one project, newest first,
         optionally filtered by event type, agent slug or session."""
-        async with _translated_tool_errors():
+        async with translated_tool_errors():
             async with session_scope_provider() as session:
                 events = await event_service.list_events(
                     session,
@@ -277,6 +239,7 @@ def create_mcp_server(
                     events=items,
                 )
 
+    register_management_tools(server, session_scope_provider)
     return server
 
 
@@ -287,4 +250,10 @@ def main() -> None:
     server.run("stdio")
 
 
-__all__ = ["SessionScopeProvider", "TOOL_NAMES", "create_mcp_server", "main"]
+__all__ = [
+    "CORE_TOOL_NAMES",
+    "SessionScopeProvider",
+    "TOOL_NAMES",
+    "create_mcp_server",
+    "main",
+]

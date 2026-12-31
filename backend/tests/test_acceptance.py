@@ -405,7 +405,7 @@ def test_acceptance_2_memory_created_via_api_is_retrievable_by_configured_codex(
     connected = runner.invoke(cli_app, ["connect", "codex"])
     assert connected.exit_code == 0, connected.output
     assert "Codex MCP configuration written and verified." in connected.output
-    assert "5 MemSync tools" in connected.output
+    assert "required MemSync tools" in connected.output
     assert "Codex hooks written and verified." in connected.output
 
     config_file = paths["codex_dir"] / "config.toml"

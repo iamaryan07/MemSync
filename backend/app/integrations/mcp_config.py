@@ -155,10 +155,12 @@ def verify_launch(spec: McpLaunchSpec, *, timeout: float = 20.0) -> tuple[str, .
             f"({exc.__class__.__name__}: {detail})."
         ) from exc
 
-    if tuple(names) != EXPECTED_TOOL_NAMES:
+    # Additive check: every required tool must exist; extra tools are allowed.
+    missing = [name for name in EXPECTED_TOOL_NAMES if name not in names]
+    if missing:
         raise IntegrationError(
-            "The configured MCP server did not expose the expected five MemSync "
-            f"tools (found: {', '.join(names) or 'none'})."
+            "The configured MCP server did not expose the required MemSync "
+            f"tools (missing: {', '.join(missing)})."
         )
     return tuple(names)
 

@@ -218,7 +218,7 @@ async def _get_memory(
 # --- provenance ------------------------------------------------------------
 
 
-async def _evidence(
+async def list_evidence(
     session: AsyncSession, memory_id: uuid.UUID
 ) -> list[MemoryEvidence]:
     result = await session.execute(
@@ -233,7 +233,7 @@ async def build_provenance(
     session: AsyncSession, memory: Memory
 ) -> ProvenanceSummary:
     """Summarize the evidence behind one memory for comparison."""
-    rows = await _evidence(session, memory.id)
+    rows = await list_evidence(session, memory.id)
     events = {
         row.event_id or row.event_external_id
         for row in rows
@@ -884,7 +884,7 @@ async def inspect_conflict(
         sides[f"{label}_provenance"] = await build_provenance(session, memory)
         sides[f"{label}_evidence"] = [
             MemoryEvidenceRead.model_validate(row)
-            for row in await _evidence(session, memory_id)
+            for row in await list_evidence(session, memory_id)
         ]
         sides[f"{label}_versions"] = [
             MemoryVersionRead.model_validate(row)

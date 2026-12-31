@@ -242,7 +242,7 @@ async def _union_evidence(
     """
     rows: dict[tuple, MemoryEvidence] = {}
     for original in originals:
-        evidence = list(await conflict_service._evidence(session, original.id))
+        evidence = list(await conflict_service.list_evidence(session, original.id))
         if original.source_event_id is not None and not any(
             row.event_id == original.source_event_id for row in evidence
         ):

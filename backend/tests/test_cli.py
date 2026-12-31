@@ -289,7 +289,7 @@ def test_connect_claude_writes_user_scope_config_and_preserves_other_fields(
     result = runner.invoke(app, ["connect", "claude"])
     assert result.exit_code == 0, result.output
     assert "Claude Code MCP configuration written and verified." in result.output
-    assert "5 MemSync tools" in result.output
+    assert "required MemSync tools" in result.output
     assert str(config_file) in result.output
     assert "Claude Code hooks written and verified." in result.output
     assert str(settings_file) in result.output
@@ -397,7 +397,7 @@ def test_connect_codex_writes_config_and_preserves_existing_toml(
     result = runner.invoke(app, ["connect", "codex"])
     assert result.exit_code == 0, result.output
     assert "Codex MCP configuration written and verified." in result.output
-    assert "5 MemSync tools" in result.output
+    assert "required MemSync tools" in result.output
     assert str(config_file) in result.output
 
     text = config_file.read_text(encoding="utf-8")
@@ -594,7 +594,7 @@ def test_doctor_warns_until_agents_are_connected_then_passes(
     assert "4 events" in after.output
     assert "command verified" in after.output
     assert "review and trust hooks in Codex `/hooks`" in after.output
-    assert "MCP handshake + 5 tools verified" in after.output
+    assert "MCP handshake + required tools verified" in after.output
     assert "All checks passed." in after.output
 
 
