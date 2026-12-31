@@ -352,6 +352,47 @@ async def search_memory(
     return [item.memory for item in result.items]
 
 
+async def _context_memories(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    statuses: list[str],
+    memory_type: MemoryType | str | None,
+    limit: int,
+) -> list[Memory]:
+    """Select the best-ranked memories, returned newest-updated first."""
+    settings = get_settings()
+    settings = settings.model_copy(
+        update={
+            "retrieval_candidate_limit": max(settings.retrieval_candidate_limit, limit)
+        }
+    )
+    filters = retrieval_service.RetrievalFilters(
+        statuses=statuses,
+        memory_types=(
+            None if memory_type is None else [_resolve_memory_type(memory_type)]
+        ),
+    )
+    memories: list[Memory] = []
+    while len(memories) < limit:
+        page = await retrieval_service.retrieve_memories(
+            session,
+            project_id,
+            filters=filters,
+            limit=min(limit - len(memories), retrieval_service.MAX_PAGE_SIZE),
+            offset=len(memories),
+            settings=settings,
+        )
+        memories.extend(item.memory for item in page.items)
+        if not page.has_more:
+            break
+    return sorted(
+        memories,
+        key=lambda item: (item.updated_at, item.created_at, item.id),
+        reverse=True,
+    )
+
+
 async def get_project_context(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -365,7 +406,9 @@ async def get_project_context(
 
     Includes project metadata, active non-deleted memories (optionally filtered
     by type or explicit lifecycle statuses), recent events and project-scoped
-    totals. Never includes another project's data or user-deleted memories.
+    totals. When more than ``memory_limit`` memories match, the retrieval
+    engine selects the best-ranked ones (identical copies once); they are
+    listed newest-updated first. Never includes another project's data or user-deleted memories.
     """
     if memory_limit < 1 or memory_limit > MAX_CONTEXT_MEMORIES:
         raise InvalidDataError(
@@ -379,19 +422,13 @@ async def get_project_context(
 
     project = await get_project(session, project_id)
 
-    memory_statement = _memory_query().where(
-        Memory.project_id == project_id,
-        Memory.deleted_at.is_(None),
-        Memory.status.in_(status_values),
+    memories = await _context_memories(
+        session,
+        project_id,
+        statuses=status_values,
+        memory_type=memory_type,
+        limit=memory_limit,
     )
-    if memory_type is not None:
-        memory_statement = memory_statement.where(
-            Memory.memory_type == _resolve_memory_type(memory_type)
-        )
-    memory_statement = memory_statement.order_by(
-        Memory.updated_at.desc(), Memory.created_at.desc(), Memory.id.desc()
-    ).limit(memory_limit)
-    memories = list((await session.execute(memory_statement)).scalars().all())
 
     recent_events = (
         await event_service.list_events(session, project_id, limit=event_limit)

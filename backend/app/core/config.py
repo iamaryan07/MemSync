@@ -245,16 +245,24 @@ class Settings(BaseSettings):
         validation_alias="MEMSYNC_SEMANTIC_MAX_DISTANCE",
     )
     context_token_budget: int = Field(
-        default=2000, validation_alias="MEMSYNC_CONTEXT_TOKEN_BUDGET"
+        default=2000,
+        ge=1,
+        le=100_000,
+        validation_alias="MEMSYNC_CONTEXT_TOKEN_BUDGET",
     )
     hook_context_token_budget: int = Field(
-        default=1200, validation_alias="MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET"
+        default=1200,
+        ge=1,
+        le=100_000,
+        validation_alias="MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET",
     )
     context_tokenizer: str = Field(
         default="auto", validation_alias="MEMSYNC_CONTEXT_TOKENIZER"
     )
     context_fallback_chars_per_token: int = Field(
-        default=4, validation_alias="MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN"
+        default=4,
+        ge=1,
+        validation_alias="MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN",
     )
 
     @field_validator("log_level")

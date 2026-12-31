@@ -179,8 +179,16 @@ from PostgreSQL. Migration `0006_phase2_retrieval_indexes` adds two indexes for
 ordered reads (run `memsync db setup` to apply it). See
 `docs/phase2/milestone-11-retrieval-caching.md`.
 
-Context assembly, expanded MCP/CLI interfaces, instruction and hook
-enhancements remain upcoming Phase 2 milestones.
+Milestone 12 adds layered context assembly
+(`backend/app/services/context_service.py`): project overview, long-term
+knowledge, current working context and history, within a hard token budget,
+with provenance for every line. Claude Code and Codex session-start hooks
+inject it. `get_project_context` keeps its response shape and now selects
+memories through the retrieval engine. No schema change. See
+`docs/phase2/milestone-12-context-assembly.md`.
+
+Expanded MCP/API/CLI interfaces, instruction and hook enhancements remain
+upcoming Phase 2 milestones.
 
 ## Stack
 
@@ -307,7 +315,7 @@ logged.
 
 These optional settings define Phase 2 safety and resource defaults. External
 providers remain disabled by default, and core MemSync behavior works without
-them. Later milestones wire the retrieval/context settings into their services.
+them.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -341,8 +349,8 @@ them. Later milestones wire the retrieval/context settings into their services.
 | `MEMSYNC_SEMANTIC_MAX_DISTANCE` | `0.45` | Maximum cosine distance for semantic matches. |
 | `MEMSYNC_CONTEXT_TOKEN_BUDGET` | `2000` | Hard token budget for assembled context. |
 | `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` | `1200` | Smaller hard token budget for hook context injection. |
-| `MEMSYNC_CONTEXT_TOKENIZER` | `auto` | Tokenizer selection (`auto` uses deterministic fallback when unavailable). |
-| `MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN` | `4` | Documented deterministic token-count fallback divisor. |
+| `MEMSYNC_CONTEXT_TOKENIZER` | `auto` | `auto`, `chars` or `tiktoken[:encoding]`. `tiktoken` is optional and installed separately; `auto` uses it only with `TIKTOKEN_CACHE_DIR` set, else the deterministic fallback. |
+| `MEMSYNC_CONTEXT_FALLBACK_CHARS_PER_TOKEN` | `4` | Fallback count: ASCII characters divided by this, plus one token per non-ASCII UTF-8 byte. |
 
 LLM extraction is disabled by default and never runs synchronously in hooks.
 To opt into local Ollama, set `MEMSYNC_LLM_PROVIDER=ollama` and
@@ -653,7 +661,7 @@ Claude adapter mapping (verified against Claude Code 2.1.224 hook payloads):
 
 | Hook event | Captured universal event |
 |---|---|
-| `SessionStart` | `session_started` (with source/model if present) + injected bounded project context |
+| `SessionStart` | `session_started` (with source/model if present) + injected layered context within `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` |
 | `PostToolUse` for `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_modified` with file path and tool name (no file content) |
 | `PostToolUseFailure` for `Bash` (non-interrupt) | `error_encountered` with bounded, redacted error text and tool name |
 | `Stop` | `task_completed` with bounded, redacted summary (not extracted as a memory) |
@@ -746,7 +754,7 @@ Codex adapter mapping:
 
 | Hook event | Captured universal event |
 |---|---|
-| `SessionStart` | `session_started` (with source/model if present) + injected bounded project context |
+| `SessionStart` | `session_started` (with source/model if present) + injected layered context within `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` |
 | `PostToolUse` for `apply_patch` | `file_modified` with the list of added/updated/deleted/moved paths extracted from patch headers; patch contents are never stored |
 | `Stop` | `task_completed` with bounded, redacted summary (deterministic per turn when `turn_id` is present; not extracted as a memory) |
 | `SessionEnd` | `session_ended` with reason |
@@ -981,8 +989,8 @@ honestly:
   deterministic processing). There is still no long-running background worker
   or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs or LLM
   jobs. Automated tests use a deterministic test provider and mocked transport
-  rather than a live Ollama server. Layered context assembly and expanded
-  MCP/CLI administration (including conflict inspection/resolution) are
+  rather than a live Ollama server. Assembled context has no HTTP/MCP/CLI
+  surface yet; expanded MCP/CLI administration (including conflict inspection/resolution) is
   delivered by later Phase 2 milestones. Embeddings are generated only with a
   configured provider, only on explicit create/update or through
   `embedding_service.embed_pending_memories`, which nothing schedules yet.

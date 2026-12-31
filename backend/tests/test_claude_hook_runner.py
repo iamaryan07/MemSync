@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.claude import ClaudeAdapter
 from app.agents.claude_hook import main as hook_main
-from app.agents.context import format_project_context
 from app.agents.hooks import format_hook_error, process_hook, resolve_project_root
 from app.core.config import get_settings
 from app.core.exceptions import InvalidDataError
@@ -28,7 +27,12 @@ from app.database.connection import create_database_engine
 from app.database.models import Event, Project, Session
 from app.schemas.event import EventType
 from app.schemas.memory import MemoryCreate
-from app.services import event_service, memory_service, project_service
+from app.services import (
+    context_service,
+    event_service,
+    memory_service,
+    project_service,
+)
 
 NOW = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
 
@@ -298,7 +302,9 @@ async def test_projects_are_isolated_in_sessions_events_and_context(
     context_a = await memory_service.get_project_context(
         db_session, start_a.project_id, memory_limit=20, event_limit=5
     )
-    rendered_a = format_project_context(context_a)
+    rendered_a = (
+        await context_service.assemble_context(db_session, context_a.project.id)
+    ).text
     assert "Project B secret plan" not in rendered_a
 
     # Re-run SessionStart in A: project B memory is still not injected.
@@ -391,12 +397,17 @@ async def test_context_formatting_is_bounded(
     context = await memory_service.get_project_context(
         db_session, start.project_id, memory_limit=20, event_limit=5
     )
-    bounded = format_project_context(context, max_chars=300)
-    assert len(bounded) <= 300
-    assert "MemSync context truncated" in bounded
-    assert len(format_project_context(context)) <= 6000
-    with pytest.raises(ValueError):
-        format_project_context(context, max_chars=0)
+    bounded = await context_service.assemble_context(
+        db_session, context.project.id, max_chars=300
+    )
+    assert len(bounded.text) <= 300
+    assert bounded.omitted > 0
+    full = await context_service.assemble_context(db_session, context.project.id)
+    assert len(full.text) > len(bounded.text)
+    with pytest.raises(InvalidDataError):
+        await context_service.assemble_context(
+            db_session, context.project.id, max_chars=0
+        )
 
 
 def test_format_hook_error_redacts_credentials_and_walks_causes() -> None:

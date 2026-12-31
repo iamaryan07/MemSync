@@ -122,8 +122,8 @@ def create_mcp_server(
         ] = memory_service.DEFAULT_CONTEXT_EVENTS,
         memory_type: MemoryType | None = None,
     ) -> ProjectContext:
-        """Return bounded context for one project: project details, latest
-        memories, recent events and project totals. Never includes other
+        """Return bounded context for one project: project details, most
+        relevant memories, recent events and project totals. Never includes other
         projects' data."""
         async with _translated_tool_errors():
             async with session_scope_provider() as session:

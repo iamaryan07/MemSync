@@ -24,7 +24,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.base import AgentAdapter
-from app.agents.context import format_project_context
 from app.core.config import get_settings
 from app.core.exceptions import (
     DATABASE_EXCEPTIONS,
@@ -40,8 +39,8 @@ from app.schemas.project import ProjectCreate
 from app.schemas.session import SessionCreate
 from app.services import (
     agent_service,
+    context_service,
     event_service,
-    memory_service,
     project_service,
     session_service,
 )
@@ -50,6 +49,8 @@ logger = get_logger(__name__)
 
 HOOK_CONTEXT_MEMORY_LIMIT = 20
 HOOK_CONTEXT_EVENT_LIMIT = 5
+#: Character ceiling on injected context, on top of the token budget.
+HOOK_CONTEXT_MAX_CHARS = 6000
 HOOK_OPERATION_TIMEOUT_SECONDS = 8.0
 HOOK_DB_POOL_SIZE = 1
 
@@ -225,18 +226,23 @@ async def process_hook(
 
     output: dict[str, Any] | None = None
     if result.include_context:
-        context = await memory_service.get_project_context(
+        settings = get_settings()
+        context = await context_service.assemble_context(
             session,
             project_id,
-            memory_limit=HOOK_CONTEXT_MEMORY_LIMIT,
+            token_budget=settings.hook_context_token_budget,
+            max_chars=HOOK_CONTEXT_MAX_CHARS,
+            layer_limit=HOOK_CONTEXT_MEMORY_LIMIT,
             event_limit=HOOK_CONTEXT_EVENT_LIMIT,
+            settings=settings,
         )
-        output = {
-            "hookSpecificOutput": {
-                "hookEventName": result.hook_name,
-                "additionalContext": format_project_context(context),
+        if context.text:  # a tiny budget injects nothing
+            output = {
+                "hookSpecificOutput": {
+                    "hookEventName": result.hook_name,
+                    "additionalContext": context.text,
+                }
             }
-        }
 
     event_ids: list[str] = []
     created_ids: list[str] = []
@@ -309,6 +315,7 @@ def run_hook(
 
 __all__ = [
     "HOOK_CONTEXT_EVENT_LIMIT",
+    "HOOK_CONTEXT_MAX_CHARS",
     "HOOK_CONTEXT_MEMORY_LIMIT",
     "HookExecutionError",
     "HookOutcome",
