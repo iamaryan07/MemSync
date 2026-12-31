@@ -3,7 +3,8 @@
 Commands:
     memsync init
     memsync db setup | status
-    memsync connect claude | codex
+    memsync connect claude | codex | opencode
+    memsync instructions install | show | status
     memsync project init | list
     memsync jobs status | process
     memsync memory stats | list | show | delete | deleted | expire | purge
@@ -42,6 +43,7 @@ from app.schemas.project import ProjectCreate
 from app.services import diagnostics_service, management_service, project_service
 from memsync_cli import __version__
 from memsync_cli.admin import register_admin_commands
+from memsync_cli.agents import connect_opencode_command, instructions_app
 from memsync_cli.common import fail, load_settings, resolve_project_root
 from memsync_cli.database import (
     DatabaseStatus,
@@ -83,6 +85,8 @@ project_app = typer.Typer(
 )
 app.add_typer(db_app, name="db")
 app.add_typer(connect_app, name="connect")
+app.add_typer(instructions_app)
+connect_app.command("opencode")(connect_opencode_command)
 app.add_typer(project_app, name="project")
 register_admin_commands(app)
 

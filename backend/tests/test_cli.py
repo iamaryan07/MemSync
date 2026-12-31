@@ -148,7 +148,7 @@ def test_init_creates_config_and_env_and_is_idempotent(
     test_db_name = make_url(test_database_url).database
     assert config["database"] == {
         "host": "127.0.0.1",
-        "port": 5432,
+        "port": make_url(test_database_url).port,
         "database": test_db_name,
     }
     config_text = config_file.read_text(encoding="utf-8")

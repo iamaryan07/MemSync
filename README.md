@@ -199,7 +199,11 @@ consolidate | context`) over the same services, plus provider, policy, job and
 schema diagnostics. No schema change. See
 `docs/phase2/milestone-14-cli-administration.md`.
 
-Instruction templates and hook enhancements remain upcoming Phase 2
+Milestone 15 adds instruction templates for Claude Code, Codex and OpenCode
+and a safe OpenCode project setup. No schema change. See
+`docs/phase2/milestone-15-instructions-opencode.md`.
+
+Hook enhancements and end-to-end verification remain upcoming Phase 2
 milestones.
 
 ## Stack
@@ -280,6 +284,8 @@ data).
 | `memsync project list` | List registered projects with IDs and root paths. |
 | `memsync connect claude` | Write and verify the Claude Code user-scope MCP server entry and hook entries. |
 | `memsync connect codex` | Write and verify the Codex user-scope MCP server entry and hook entries, and print the Codex `/hooks` trust reminder. |
+| `memsync connect opencode [--path DIR]` | Add MemSync to a registered project's `opencode.json` and `AGENTS.md`, and verify the server. |
+| `memsync instructions install AGENT` / `show AGENT` / `status` | Install, print or inspect the agent instructions (`claude`, `codex`, `opencode`). |
 | `memsync status` | Show local config, database/schema, project counts, current-directory project, and Claude/Codex integration summaries. |
 | `memsync jobs process` | Process queued extraction jobs, including optional LLM extraction (`--limit`, default 20; `--project` to restrict). |
 | `memsync jobs status` | Job totals and recent jobs of a project (`--status`, `--limit`). |
@@ -802,6 +808,26 @@ Codex adapter mapping:
 After connecting, restart Codex and verify with `codex mcp list` or `/mcp` (and
 complete the `/hooks` trust step above).
 
+## OpenCode and agent instructions
+
+A connected MCP server is only available; agents call its tools when told to.
+From a registered project:
+
+```bash
+memsync connect opencode              # opencode.json + AGENTS.md
+memsync instructions install claude   # CLAUDE.md
+memsync instructions install codex    # AGENTS.md (shared with OpenCode)
+opencode mcp list                     # memsync should be "connected"
+```
+
+Only a marked block and the `mcp.servers.memsync` entry are written; other
+content is preserved, differing or hand-edited MemSync settings need
+`--replace`, and failed verification restores the files. MemSync installs no
+OpenCode hooks or plugins, so nothing is injected or recorded automatically
+there. `opencode.json` holds local absolute paths and the instructions a local
+project ID, so review them before committing. Details and limitations:
+`docs/phase2/milestone-15-instructions-opencode.md`.
+
 ## Memory sharing workflow
 
 1. In a project registered with `memsync project init`, start Claude Code
@@ -1086,7 +1112,7 @@ MemSync/
 │   │   ├── agents/                  # adapter interface, Claude/Codex adapters, hook bridge
 │   │   ├── core/                    # config, logging, redaction, exceptions
 │   │   ├── database/                # async engine, models, Alembic migrations
-│   │   ├── integrations/            # verified Claude/Codex MCP + hook config writers
+│   │   ├── integrations/            # Claude/Codex/OpenCode config writers and instruction templates
 │   │   ├── mcp_server/              # standalone stdio MCP server
 │   │   ├── providers/               # optional provider-independent LLM interfaces (Ollama, OpenAI-compatible, deterministic test)
 │   │   ├── schemas/                 # Pydantic request/response models
