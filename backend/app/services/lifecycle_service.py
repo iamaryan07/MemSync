@@ -32,6 +32,7 @@ from app.database.models import (
     Project,
 )
 from app.schemas.memory import MemoryCategory, MemoryStatus
+from app.services import retrieval_cache
 
 logger = get_logger(__name__)
 
@@ -529,6 +530,7 @@ async def increment_project_revision(
         raise NotFoundError(f"Project {project_id} not found.")
 
     revision = int(row.memory_revision)
+    retrieval_cache.mark_project_changed(session, project_id)
     loaded_project = session.identity_map.get(identity_key(Project, project_id))
     if loaded_project is not None:
         attributes.set_committed_value(loaded_project, "memory_revision", revision)

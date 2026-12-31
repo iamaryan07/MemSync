@@ -264,6 +264,25 @@ class Memory(Base):
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
         Index("ix_memories_search_vector_gin", "search_vector", postgresql_using="gin"),
+        Index(
+            "ix_memories_retrieval_rank",
+            "project_id",
+            "status",
+            "importance",
+            "confidence",
+            "updated_at",
+            "id",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index(
+            "ix_memories_retrieval_recent",
+            "project_id",
+            "status",
+            "updated_at",
+            "created_at",
+            "id",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
         CheckConstraint(
             "category IN ('working', 'semantic', 'episodic')", name="category_valid"
         ),

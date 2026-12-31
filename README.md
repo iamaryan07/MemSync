@@ -18,8 +18,8 @@ telemetry or frontend are required.
 - **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
   with a persistent Docker volume. Schema managed by Alembic (Phase 1 baseline
   plus Phase 2 migrations `0002_phase2_memory_schema`,
-  `0003_phase2_processing_jobs`, `0004_phase2_extraction` and
-  `0005_phase2_conflicts`).
+  `0003_phase2_processing_jobs`, `0004_phase2_extraction`,
+  `0005_phase2_conflicts` and `0006_phase2_retrieval_indexes`).
 - **Universal event system** with validation, normalization, project/session
   association, race-safe duplicate prevention (`event_id` unique) and secret
   redaction before persistence.
@@ -170,8 +170,17 @@ bounded pagination. Embeddings are disabled by default; Ollama is the first
 supported provider and the model must produce exactly 1536 dimensions. See
 `docs/phase2/milestone-10-hybrid-retrieval.md`.
 
-Retrieval caching, context assembly, expanded MCP/CLI interfaces, instruction
-and hook enhancements remain upcoming Phase 2 milestones.
+Milestone 11 caches retrieval rankings in each process, keyed by the project's
+memory revision plus the query, filters and ranking configuration. Every
+memory-affecting write increments that revision in its own transaction, so
+committed changes from any process are visible on the next search and rolled
+back writes change nothing. Only ids and scores are cached; rows are re-read
+from PostgreSQL. Migration `0006_phase2_retrieval_indexes` adds two indexes for
+ordered reads (run `memsync db setup` to apply it). See
+`docs/phase2/milestone-11-retrieval-caching.md`.
+
+Context assembly, expanded MCP/CLI interfaces, instruction and hook
+enhancements remain upcoming Phase 2 milestones.
 
 ## Stack
 
@@ -325,8 +334,8 @@ them. Later milestones wire the retrieval/context settings into their services.
 | `MEMSYNC_EMBEDDING_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible embedding endpoint. |
 | `MEMSYNC_EMBEDDING_TIMEOUT_SECONDS` | `30` | Embedding request timeout. |
 | `MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT` | `100` | Bounded candidate set for hybrid retrieval. |
-| `MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS` | `60` | Project-revision-keyed retrieval cache TTL. |
-| `MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES` | `512` | In-process retrieval cache size bound. |
+| `MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS` | `60` | Project-revision-keyed retrieval cache TTL; `0` disables the cache. |
+| `MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES` | `512` | In-process retrieval cache size bound (least recently used); `0` disables the cache. |
 | `MEMSYNC_RETRIEVAL_WEIGHT_KEYWORD` / `_SEMANTIC` / `_IMPORTANCE` / `_CONFIDENCE` / `_RECENCY` | `0.40` / `0.30` / `0.15` / `0.10` / `0.05` | Hybrid ranking signal weights. |
 | `MEMSYNC_RETRIEVAL_WEIGHT_STATUS` / `_CATEGORY` | `0.10` / `0.05` | Ranking weights for lifecycle status and category. |
 | `MEMSYNC_SEMANTIC_MAX_DISTANCE` | `0.45` | Maximum cosine distance for semantic matches. |
@@ -473,6 +482,9 @@ is required.
 conflict type, status (`disputed`, `resolved`, `dismissed`), resolution and
 audit fields, an optimistic-lock `version` and JSONB metadata, unique per
 project, pair and type.
+
+`0006_phase2_retrieval_indexes` adds two partial indexes on non-deleted
+memories for ranked and most-recent reads; it changes no data.
 
 ### Universal events and privacy
 
@@ -912,6 +924,10 @@ validated LLM proposals. See
 retrieval, semantic retrieval with deterministic embeddings, dimension and
 provider/model compatibility, graceful degradation, ranking, deduplication,
 pagination, candidate bounds and embedding storage.
+
+`backend/tests/test_retrieval_cache.py` commits for real and covers cache
+hits, misses, TTL and size bounds, invalidation by every kind of memory write,
+rollback safety, changes made by another process and index use.
 
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:

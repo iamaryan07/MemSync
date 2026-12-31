@@ -566,6 +566,8 @@ async def _create_conflict(
                 relation_type=CONFLICTS_WITH_RELATION,
             )
         )
+        # Relations are searchable (``related_to``), even without a transition.
+        await lifecycle_service.increment_project_revision(session, older.project_id)
     await session.flush()
 
     if (

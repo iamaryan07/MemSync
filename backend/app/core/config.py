@@ -188,10 +188,13 @@ class Settings(BaseSettings):
         validation_alias="MEMSYNC_RETRIEVAL_CANDIDATE_LIMIT",
     )
     retrieval_cache_ttl_seconds: float = Field(
-        default=60.0, validation_alias="MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS"
+        default=60.0,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="MEMSYNC_RETRIEVAL_CACHE_TTL_SECONDS",
     )
     retrieval_cache_max_entries: int = Field(
-        default=512, validation_alias="MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES"
+        default=512, ge=0, validation_alias="MEMSYNC_RETRIEVAL_CACHE_MAX_ENTRIES"
     )
     retrieval_weight_keyword: float = Field(
         default=0.40,

@@ -4,13 +4,18 @@ Every query is scoped to one project. Two bounded candidate sets (keyword and,
 when a compatible provider is configured, semantic) are merged, deduplicated,
 ranked by a weighted sum of signals and paginated. Without a provider, or when
 it fails, retrieval is keyword-only.
+
+Rankings are cached per project memory revision (see ``retrieval_cache``), so
+repeating a query costs one revision lookup and one primary-key read.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from typing import Any
 
@@ -20,14 +25,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import InvalidDataError
+from app.core.exceptions import InvalidDataError, NotFoundError
 from app.core.logging import get_logger
 from app.core.redaction import redact_text
-from app.database.models import Agent, Memory, MemoryRelation
+from app.database.models import Agent, Memory, MemoryRelation, Project
 from app.providers import embedding
 from app.schemas.memory import MemoryCategory, MemoryStatus, MemoryType
-from app.services import lifecycle_service
-from app.services.project_service import get_project
+from app.services import lifecycle_service, retrieval_cache
 
 logger = get_logger(__name__)
 
@@ -82,6 +86,8 @@ class RetrievalResult:
     semantic_used: bool = False
     #: Sanitized reason semantic retrieval was skipped after a failure.
     semantic_error: str | None = None
+    #: Whether the ranking was served from the retrieval cache.
+    cached: bool = False
 
 
 @dataclass
@@ -290,6 +296,100 @@ def _duplicate_key(memory: Memory) -> tuple[str, str, str, str]:
     )
 
 
+async def _project_state(
+    session: AsyncSession, project_id: uuid.UUID
+) -> tuple[int, bool]:
+    """Return the project's revision and whether this transaction has written."""
+    row = (
+        await session.execute(
+            select(
+                Project.memory_revision,
+                func.pg_current_xact_id_if_assigned().is_not(None),
+            ).where(Project.id == project_id)
+        )
+    ).one_or_none()
+    if row is None:
+        raise NotFoundError(f"Project {project_id} not found.")
+    return int(row[0]), bool(row[1])
+
+
+def _canonical(value: Any) -> Any:
+    """Order- and enum-independent form of a filter value."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, str):  # includes str enums
+        return str(getattr(value, "value", value))
+    if isinstance(value, Sequence):
+        return sorted({str(_canonical(item)).strip().lower() for item in value})
+    return str(value)
+
+
+def _fingerprint(
+    query: str | None,
+    filters: RetrievalFilters,
+    settings: Settings,
+    identity: tuple[str, str] | None,
+) -> str:
+    """Hash of everything besides stored memories that shapes a ranking."""
+    values = {item.name: getattr(filters, item.name) for item in fields(filters)}
+    if values["statuses"] is None:
+        values["statuses"] = ["active"]
+    for name in ("statuses", "memory_types", "categories", "source_agents"):
+        if isinstance(values[name], str):
+            values[name] = [values[name]]
+    payload = {
+        "query": query,
+        "filters": {name: _canonical(value) for name, value in values.items()},
+        "config": {
+            name: getattr(settings, name)
+            for name in sorted(type(settings).model_fields)
+            if name.startswith(("retrieval_", "semantic_"))
+        },
+        "embedding": identity,
+    }
+    encoded = json.dumps(payload, sort_keys=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+async def _from_cache(
+    session: AsyncSession,
+    key: retrieval_cache.CacheKey,
+    statement: Any,
+    conditions: list[Any],
+    limit: int,
+    offset: int,
+) -> RetrievalResult | None:
+    """Rebuild one page from a cached ranking, re-reading its rows."""
+    ranking = retrieval_cache.cache.get(key)
+    if ranking is None:
+        return None
+    page = ranking.items[offset : offset + limit]
+    memories: dict[uuid.UUID, Memory] = {}
+    if page:
+        statement = statement.where(
+            Memory.id.in_([item[0] for item in page]), *conditions
+        )
+        memories = {m.id: m for m in (await session.execute(statement)).scalars()}
+    if len(memories) != len(page):
+        # Rows changed without a revision bump (or just now): rank again.
+        retrieval_cache.cache.discard(key)
+        return None
+    return RetrievalResult(
+        items=[
+            RetrievedMemory(memories[memory_id], score, dict(signals))
+            for memory_id, score, signals in page
+        ],
+        total=len(ranking.items),
+        limit=limit,
+        offset=offset,
+        has_more=offset + limit < len(ranking.items),
+        semantic_used=ranking.semantic_used,
+        cached=True,
+    )
+
+
 async def retrieve_memories(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -306,7 +406,9 @@ async def retrieve_memories(
 
     Without ``query`` the filtered memories are ranked on their stored signals.
     At most ``retrieval_candidate_limit`` candidates per source are considered,
-    so pagination ends there.
+    so pagination ends there. All pages of one query share a cached ranking.
+    Passing ``now``, or calling inside a transaction that has already written,
+    bypasses the cache.
     """
     if limit < 1 or limit > MAX_PAGE_SIZE:
         raise InvalidDataError(f"limit must be between 1 and {MAX_PAGE_SIZE}.")
@@ -318,8 +420,42 @@ async def retrieve_memories(
         terms = query.split()
         if not terms:
             raise InvalidDataError("query must not be empty.")
-    conditions = _conditions(project_id, filters or RetrievalFilters())
-    await get_project(session, project_id)
+    filters = filters or RetrievalFilters()
+    conditions = _conditions(project_id, filters)
+    revision, has_written = await _project_state(session, project_id)
+
+    base = select(Memory).options(joinedload(Memory.source_agent))
+    key: retrieval_cache.CacheKey | None = None
+    if (
+        now is None
+        and not has_written
+        and not (session.new or session.dirty or session.deleted)
+        and settings.retrieval_cache_ttl_seconds > 0
+        and settings.retrieval_cache_max_entries > 0
+    ):
+        # Refresh rows this session loaded before another commit changed them.
+        base = base.execution_options(populate_existing=True)
+        try:
+            if query is not None:
+                provider = provider or embedding.build_embedding_provider(settings)
+            identity_used = (
+                provider.identity if query is not None and provider else None
+            )
+        except Exception:
+            pass  # _embed_query reports it; degraded results are not cached
+        else:
+            key = retrieval_cache.CacheKey(
+                session.get_bind().engine.url.render_as_string(hide_password=True),
+                project_id,
+                revision,
+                _fingerprint(query, filters, settings, identity_used),
+            )
+            found_page = await _from_cache(
+                session, key, base, conditions, limit, offset
+            )
+            if found_page is not None:
+                return found_page
+
     window = settings.retrieval_candidate_limit
 
     vector = identity = error = None
@@ -331,7 +467,6 @@ async def retrieve_memories(
     if vector is not None:
         distance = Memory.embedding.cosine_distance(vector)
 
-    base = select(Memory).options(joinedload(Memory.source_agent))
     candidates: dict[uuid.UUID, _Candidate] = {}
 
     if terms:
@@ -397,6 +532,20 @@ async def retrieve_memories(
     for candidate in ranked:  # keeps the best-ranked copy of identical text
         unique.setdefault(_duplicate_key(candidate.memory), candidate)
     results = list(unique.values())
+
+    if key is not None and error is None:
+        retrieval_cache.cache.put(
+            key,
+            retrieval_cache.CachedRanking(
+                items=tuple(
+                    (item.memory.id, item.score, tuple(item.signals.items()))
+                    for item in results
+                ),
+                semantic_used=identity is not None,
+            ),
+            ttl=settings.retrieval_cache_ttl_seconds,
+            max_entries=settings.retrieval_cache_max_entries,
+        )
 
     return RetrievalResult(
         items=[

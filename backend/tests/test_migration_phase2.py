@@ -33,7 +33,8 @@ PHASE2_REVISION = "0002_phase2_memory_schema"
 PHASE3_REVISION = "0003_phase2_processing_jobs"
 PHASE4_REVISION = "0004_phase2_extraction"
 PHASE5_REVISION = "0005_phase2_conflicts"
-HEAD_REVISION = PHASE5_REVISION
+PHASE6_REVISION = "0006_phase2_retrieval_indexes"
+HEAD_REVISION = PHASE6_REVISION
 
 
 def _alembic_config(database_url: str) -> AlembicConfig:
@@ -1322,3 +1323,41 @@ def test_conflict_migration_downgrade_and_matches_models(
     assert asyncio.run(_inspect()) == (False, [])
     alembic_command.upgrade(config, "head")
     assert asyncio.run(_inspect()) == (True, [])
+
+
+def test_retrieval_index_migration_downgrade_and_matches_models(
+    migration_database_url: str,
+) -> None:
+    config = _alembic_config(migration_database_url)
+    alembic_command.upgrade(config, "head")
+    names = {"ix_memories_retrieval_rank", "ix_memories_retrieval_recent"}
+
+    def _diff(connection: Any) -> list[Any]:
+        context = MigrationContext.configure(connection)
+        return [
+            item
+            for item in compare_metadata(context, Base.metadata)
+            if "ix_memories_retrieval" in repr(item)
+        ]
+
+    async def _inspect() -> tuple[set[str], list[Any]]:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.connect() as conn:
+                found = set(
+                    await conn.scalars(
+                        text(
+                            "SELECT indexname FROM pg_indexes "
+                            "WHERE indexname LIKE 'ix_memories_retrieval%'"
+                        )
+                    )
+                )
+                return found, await conn.run_sync(_diff) if found else []
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(_inspect()) == (names, [])
+    alembic_command.downgrade(config, PHASE5_REVISION)
+    assert asyncio.run(_inspect()) == (set(), [])
+    alembic_command.upgrade(config, "head")
+    assert asyncio.run(_inspect()) == (names, [])
