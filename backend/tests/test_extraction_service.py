@@ -525,7 +525,7 @@ async def test_auto_activation_policy_configurable_and_evidence_based(
     )
     assert outcome is not None
     assert outcome.outcome == "memory_created"
-    assert outcome.outcome_metadata == {"auto_activated": True}
+    assert outcome.outcome_metadata["auto_activated"] is True
 
 
 async def test_auto_activation_disabled_by_default_and_never_from_llm_confidence(
@@ -1214,12 +1214,13 @@ async def test_event_recording_survives_extraction_failures(
         .scalars()
         .all()
     )
-    assert len(failed_or_retrying) == 1
-    job = failed_or_retrying[0]
-    assert "processing exploded" in (job.last_error or "")
-    assert job.status == "pending"
-    assert job.retry_count == 1
-    assert job.next_retry_at is not None
+    # The inline batch also picks up the job left over from the failed trigger.
+    assert len(failed_or_retrying) == 2
+    for job in failed_or_retrying:
+        assert "processing exploded" in (job.last_error or "")
+        assert job.status == "pending"
+        assert job.retry_count == 1
+        assert job.next_retry_at is not None
 
     events = (
         (

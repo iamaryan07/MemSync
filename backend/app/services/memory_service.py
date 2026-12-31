@@ -26,7 +26,7 @@ from app.schemas.memory import (
     category_for_memory_type,
 )
 from app.schemas.project import ProjectRead
-from app.services import event_service, lifecycle_service
+from app.services import conflict_service, event_service, lifecycle_service
 from app.services.agent_service import get_agent_by_name
 from app.services.event_service import get_event
 from app.services.project_service import get_project
@@ -126,9 +126,28 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
         await session.rollback()
         raise
 
-    stored = await get_memory(session, memory.id)
+    created_id = memory.id
+    await _check_conflicts(session, project_id, created_id)
+    stored = await get_memory(session, created_id)
     logger.info("Created memory %s for project %s", stored.id, project_id)
     return stored
+
+
+async def _check_conflicts(
+    session: AsyncSession, project_id: uuid.UUID, memory_id: uuid.UUID
+) -> None:
+    """Run conflict detection on a committed write without ever failing it."""
+    try:
+        await conflict_service.detect_conflicts(
+            session, project_id, memory_id=memory_id
+        )
+    except Exception as exc:
+        await session.rollback()
+        logger.warning(
+            "Conflict detection failed for memory %s: %s",
+            memory_id,
+            redact_text(str(exc))[:300],
+        )
 
 
 async def get_memory(
@@ -184,6 +203,7 @@ async def update_memory(
     )
 
     next_version: int | None = None
+    project_id: uuid.UUID | None = None
     try:
         memory = await lifecycle_service.lock_memory(session, memory_id)
         if (
@@ -226,12 +246,15 @@ async def update_memory(
                 session, memory
             )
             next_version = int(snapshot.version)
+            project_id = memory.project_id
 
         await session.commit()
     except Exception:
         await session.rollback()
         raise
 
+    if project_id is not None:
+        await _check_conflicts(session, project_id, memory_id)
     stored = await get_memory(session, memory_id)
     if next_version is not None:
         logger.info("Updated memory %s to version %s", memory_id, next_version)

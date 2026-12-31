@@ -5,6 +5,7 @@ Commands:
     memsync db setup | status
     memsync connect claude | codex
     memsync project init | list
+    memsync jobs process
     memsync status
     memsync doctor
 """
@@ -34,7 +35,7 @@ from app.integrations.mcp_config import (
     verify_launch,
 )
 from app.schemas.project import ProjectCreate
-from app.services import project_service
+from app.services import extraction_service, project_service
 from memsync_cli import __version__
 from memsync_cli.database import (
     DatabaseStatus,
@@ -76,7 +77,13 @@ project_app = typer.Typer(
 )
 app.add_typer(db_app, name="db")
 app.add_typer(connect_app, name="connect")
+jobs_app = typer.Typer(
+    name="jobs",
+    help="Run queued background processing.",
+    no_args_is_help=True,
+)
 app.add_typer(project_app, name="project")
+app.add_typer(jobs_app, name="jobs")
 
 
 def _fail(message: str, code: int = 1) -> NoReturn:
@@ -398,6 +405,46 @@ def project_list() -> None:
     for project in projects:
         typer.echo(
             f"{project.id:<36}  {project.name:<28}  {project.root_path or '-'}"
+        )
+
+
+@jobs_app.command("process")
+def jobs_process(
+    limit: int = typer.Option(
+        20,
+        "--limit",
+        min=1,
+        max=extraction_service.MAX_PENDING_JOB_LIMIT,
+        help="Maximum jobs of each kind to process.",
+    ),
+) -> None:
+    """Process queued extraction jobs, including optional LLM extraction."""
+    settings = get_settings()
+
+    async def _process(session: AsyncSession):
+        deterministic = await extraction_service.process_pending_jobs(
+            session, "cli-worker", limit=limit, settings=settings
+        )
+        llm = None
+        # Without a provider, queued LLM jobs are left pending.
+        if extraction_service.should_enqueue_llm_extraction(settings):
+            llm = await extraction_service.process_pending_llm_jobs(
+                session, "cli-worker", limit=limit, settings=settings
+            )
+        return deterministic, llm
+
+    try:
+        deterministic, llm = run_with_db(_process, settings)
+    except (MemSyncError, OSError) as exc:
+        _fail(str(exc))
+
+    for label, result in (("Extraction", deterministic), ("LLM extraction", llm)):
+        if result is None:
+            typer.echo(f"{label}: no provider configured.")
+            continue
+        typer.echo(
+            f"{label}: {result.completed_count} completed, "
+            f"{result.failed_count} failed, {result.created_count} memories created."
         )
 
 

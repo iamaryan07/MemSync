@@ -44,6 +44,16 @@ MYSQL = "The primary database is MySQL"
 _CLOCK = itertools.count()
 
 
+@pytest.fixture(autouse=True)
+def _detection_only_on_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests drive detection themselves; save-time checks would race them."""
+
+    async def _skip(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(memory_service, "_check_conflicts", _skip)
+
+
 async def _stamp(session: AsyncSession, memory: Memory) -> datetime:
     """Give memories increasing timestamps.
 
@@ -470,11 +480,13 @@ async def test_deleted_side_is_protected(db_session: AsyncSession) -> None:
         await conflict_service.resolve_conflict(
             db_session, conflict.id, "supersede_newer"
         )
-    result = await conflict_service.resolve_conflict(
-        db_session, conflict.id, "dismiss"
+    # Deletion already dismissed the conflict and restored the other side.
+    stored = await conflict_service.get_conflict(db_session, conflict.id)
+    assert stored.status == "dismissed"
+    assert (
+        await db_session.scalar(select(Memory.status).where(Memory.id == newer_id))
+        == "active"
     )
-    assert result.newer_memory.id == newer_id
-    assert result.newer_memory.status == "active"
 
 
 async def test_record_list_scope_and_validation(db_session: AsyncSession) -> None:

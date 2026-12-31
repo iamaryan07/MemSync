@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -612,8 +612,12 @@ async def claim_next_job(
                     ProcessingJob.next_retry_at <= resolved_now,
                 ),
             )
+            # Order by when each job became due so new jobs never starve
+            # retries.
             .order_by(
-                ProcessingJob.next_retry_at.asc().nullsfirst(),
+                func.coalesce(
+                    ProcessingJob.next_retry_at, ProcessingJob.created_at
+                ),
                 ProcessingJob.created_at,
                 ProcessingJob.id,
             )

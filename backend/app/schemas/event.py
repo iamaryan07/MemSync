@@ -13,6 +13,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.schemas.common import ORMBaseModel
 
 
+#: ``payload["origin"]`` of turn-finished events that agent Stop hooks generate.
+STOP_HOOK_ORIGIN = "stop_hook"
+
+
 class EventType(str, Enum):
     """Useful project event types captured by Phase 1 integrations."""
 

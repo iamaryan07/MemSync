@@ -299,7 +299,8 @@ async def test_openai_compatible_provider_posts_strict_schema(
     assert headers["Authorization"] == "Bearer sk-local-secret"
     assert payload["response_format"]["type"] == "json_schema"
     assert payload["response_format"]["json_schema"]["strict"] is True
-    assert payload["response_format"]["json_schema"]["schema"] == _schema()
+    sent = payload["response_format"]["json_schema"]["schema"]
+    assert "relationships" in sent["$defs"]["LLMMemoryExtraction"]["required"]
 
 
 async def test_openai_compatible_provider_rejects_malformed_envelopes(

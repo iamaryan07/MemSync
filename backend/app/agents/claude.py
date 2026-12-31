@@ -23,7 +23,7 @@ from typing import Any
 
 from app.agents.base import AgentAdapter, AgentHookResult, EventDraft
 from app.core.exceptions import InvalidDataError
-from app.schemas.event import EventType
+from app.schemas.event import STOP_HOOK_ORIGIN, EventType
 
 MAX_ERROR_CHARS = 2000
 MAX_SUMMARY_CHARS = 4000
@@ -251,7 +251,9 @@ class ClaudeAdapter(AgentAdapter):
             if isinstance(summary_raw, str)
             else ""
         )
-        event_payload: dict[str, Any] = {"summary": summary} if summary else {}
+        event_payload: dict[str, Any] = (
+            {"summary": summary, "origin": STOP_HOOK_ORIGIN} if summary else {}
+        )
         event = EventDraft(
             event_id=_generated_event_id(),
             event_type=EventType.TASK_COMPLETED,

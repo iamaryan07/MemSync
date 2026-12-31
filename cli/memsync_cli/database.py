@@ -282,7 +282,14 @@ async def get_overview(
     session: AsyncSession, root_path: str | None
 ) -> MemSyncOverview:
     project_count = await session.scalar(select(func.count()).select_from(Project))
-    memory_count = await session.scalar(select(func.count()).select_from(Memory))
+    memory_count = await session.scalar(
+        select(func.count())
+        .select_from(Memory)
+        .where(
+            Memory.deleted_at.is_(None),
+            Memory.status.in_(("active", "candidate", "disputed")),
+        )
+    )
     event_count = await session.scalar(select(func.count()).select_from(Event))
     current_project: ProjectSummary | None = None
     if root_path is not None:

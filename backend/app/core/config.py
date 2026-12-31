@@ -161,6 +161,11 @@ class Settings(BaseSettings):
         default="http://127.0.0.1:11434", validation_alias="MEMSYNC_LLM_BASE_URL"
     )
     llm_api_key: str | None = Field(default=None, validation_alias="MEMSYNC_LLM_API_KEY")
+    llm_context_window: int = Field(
+        default=16384,
+        ge=1024,
+        validation_alias="MEMSYNC_LLM_CONTEXT_WINDOW",
+    )
     llm_timeout_seconds: float = Field(
         default=30.0, validation_alias="MEMSYNC_LLM_TIMEOUT_SECONDS"
     )

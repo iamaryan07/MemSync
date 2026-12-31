@@ -20,6 +20,7 @@ No memory content is ever rewritten. All status changes go through
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -88,6 +89,21 @@ _EXCLUSIVE_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"sync", "async"}),
 )
 _SYNONYMS = {"postgres": "postgresql"}
+#: Words that mark a nearby number as a setting rather than an identifier
+#: (plurals are already folded by ``_claim_tokens``).
+_VALUE_WORDS = frozenset(
+    {
+        "version", "port", "timeout", "expiry", "expiration", "ttl", "limit",
+        "size", "maximum", "minimum", "max", "min", "retention", "interval",
+        "threshold", "budget", "capacity", "second", "minute", "hour", "day",
+        "week", "month", "year", "ms", "kb", "mb", "gb", "attempt", "retry",
+    }
+)
+_MIGRATION_RE = re.compile(
+    r"(?P<subject>.+?) (?:(?:has|have|wa|is|been) )*"
+    r"(?:migrated|switched|moved|changed) (?:from \S+ )?to (?P<value>\S+)"
+)
+_USAGE_RE = re.compile(r"(?P<subject>.+?) (?:use|run on) (?P<value>\S+)")
 
 
 # --- deterministic contradiction rules ------------------------------------
@@ -120,6 +136,33 @@ def _is_number(token: str) -> bool:
     return token.lstrip("-").replace(".", "").isdigit()
 
 
+def _exclusive(x: str, y: str) -> bool:
+    return x != y and any(x in group and y in group for group in _EXCLUSIVE_GROUPS)
+
+
+def _is_value(tokens: list[str], index: int) -> bool:
+    """Return True when the number at ``index`` is a setting or a version."""
+    if "." in tokens[index]:
+        return True
+    nearby = tokens[max(index - 2, 0) : index] + tokens[index + 1 : index + 2]
+    return any(token in _VALUE_WORDS for token in nearby)
+
+
+def _is_replacement(first: list[str], second: list[str]) -> bool:
+    """Match "X uses A" against "X has been migrated to B"."""
+    for usage_tokens, migration_tokens in ((first, second), (second, first)):
+        usage = _USAGE_RE.fullmatch(" ".join(usage_tokens))
+        migration = _MIGRATION_RE.fullmatch(" ".join(migration_tokens))
+        if (
+            usage
+            and migration
+            and usage["subject"] == migration["subject"]
+            and _exclusive(usage["value"], migration["value"])
+        ):
+            return True
+    return False
+
+
 def detect_contradiction(first: str, second: str) -> tuple[str, str] | None:
     """Return ``(rule, reason)`` when two statements contradict, else ``None``."""
     a, b = _claim_tokens(first), _claim_tokens(second)
@@ -129,6 +172,8 @@ def detect_contradiction(first: str, second: str) -> tuple[str, str] | None:
 
     if negated_a != negated_b and plain_a == plain_b and len(plain_a) >= 2:
         return "negation", "One statement negates the other."
+    if not negated_a and not negated_b and _is_replacement(a, b):
+        return "replacement", "One statement replaces the other's technology."
     if negated_a != negated_b or len(a) != len(b) or len(a) < 3:
         return None
 
@@ -136,12 +181,15 @@ def detect_contradiction(first: str, second: str) -> tuple[str, str] | None:
     if not differing:
         return None
     if all(_is_number(x) and _is_number(y) for x, y in differing):
-        if sum(not _is_number(token) for token in a) >= 2:
+        indexes = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if sum(not _is_number(token) for token in a) >= 2 and all(
+            _is_value(a, i) for i in indexes
+        ):
             return "numeric_value", "Statements differ only in numeric values."
         return None
     if len(differing) == 1:
         x, y = differing[0]
-        if any(x in group and y in group for group in _EXCLUSIVE_GROUPS):
+        if _exclusive(x, y):
             return (
                 "exclusive_alternative",
                 "Statements name mutually exclusive alternatives.",
@@ -354,6 +402,83 @@ def _close(
     conflict.version += 1
 
 
+# --- lifecycle follow-up ----------------------------------------------------
+
+
+async def lock_for_lifecycle_change(
+    session: AsyncSession, memory_ids: list[uuid.UUID]
+) -> None:
+    """Lock everything closing these memories' open conflicts will touch.
+
+    Must run before any memory or project row is changed, so lock order stays
+    conflict lock, then memory rows, then project row.
+    """
+    project_ids = (
+        await session.execute(
+            select(Memory.project_id).where(Memory.id.in_(memory_ids))
+        )
+    ).scalars()
+    for project_id in sorted(set(project_ids)):
+        await _lock_project_conflicts(session, project_id)
+    involved = set(memory_ids)
+    for memory_id in memory_ids:
+        for conflict in await _open_conflicts(session, memory_id):
+            involved |= {conflict.older_memory_id, conflict.newer_memory_id}
+    found = (
+        await session.execute(select(Memory.id).where(Memory.id.in_(involved)))
+    ).scalars()
+    await _lock_memories(session, set(found))
+
+
+async def close_conflicts_of(
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    *,
+    actor: str,
+    reason: str,
+) -> None:
+    """Dismiss a memory's open conflicts after it was settled from outside.
+
+    Used when a memory is deleted, expired, superseded or activated directly.
+    Each partner returns to its previous status unless another conflict is
+    still open. Does not commit; call ``lock_for_lifecycle_change`` first.
+    """
+    for conflict in await _open_conflicts(session, memory_id):
+        partner_id = (
+            conflict.older_memory_id
+            if conflict.newer_memory_id == memory_id
+            else conflict.newer_memory_id
+        )
+        _close(
+            conflict,
+            ConflictStatus.DISMISSED,
+            ConflictResolutionAction.DISMISS,
+            actor=actor,
+            reason=reason,
+        )
+        await session.flush()
+        partner = await lifecycle_service.lock_memory(
+            session, partner_id, include_deleted=True
+        )
+        previous = _previous_status(conflict, partner_id)
+        if partner.status != MemoryStatus.DISPUTED.value or not previous:
+            continue
+        others = await _open_conflicts(session, partner_id)
+        if others:
+            for other in others:
+                _remember_status(other, partner_id, previous)
+            await session.flush()
+            continue
+        await _transition(
+            session,
+            partner,
+            MemoryStatus(previous),
+            conflict=conflict,
+            actor=actor,
+            reason=reason,
+        )
+
+
 # --- creation --------------------------------------------------------------
 
 
@@ -474,6 +599,32 @@ async def _create_conflict(
     return conflict, True
 
 
+async def _alternative_mentions(
+    session: AsyncSession, base: Any, source: Memory
+) -> list[uuid.UUID]:
+    """Return memories naming an alternative to a technology ``source`` names."""
+    tokens = set(_claim_tokens(source.content))
+    alternatives = {
+        alternative
+        for group in _EXCLUSIVE_GROUPS[:4]  # technology names only
+        if group & tokens
+        for alternative in group - tokens
+    }
+    if not alternatives:
+        return []
+    statement = (
+        base.with_only_columns(Memory.id)
+        .where(
+            Memory.id != source.id,
+            Memory.category == source.category,
+            or_(*(Memory.content.ilike(f"%{name}%") for name in sorted(alternatives))),
+        )
+        .order_by(Memory.created_at.desc(), Memory.id)
+        .limit(MAX_PAIR_CANDIDATES)
+    )
+    return list((await session.execute(statement)).scalars().all())
+
+
 async def detect_conflicts(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -524,6 +675,7 @@ async def detect_conflicts(
                 settings=settings,
             )
             ids = [match.memory_id for match in matches.matches]
+            ids += await _alternative_mentions(session, base, source)
             if not ids:
                 continue
             others = (

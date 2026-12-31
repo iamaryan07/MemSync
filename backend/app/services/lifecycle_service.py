@@ -856,8 +856,18 @@ async def transition_memory_record(
     action: str | None = None,
     replacement_memory_id: uuid.UUID | None = None,
 ) -> tuple[Memory, MemoryLifecycleTransition]:
-    """Transactionally transition a memory and return it with its audit row."""
+    """Transactionally transition a memory and return it with its audit row.
+
+    A change made here settles the memory's open conflicts, so their other
+    side does not stay disputed.
+    """
+    # conflict_service builds on this module, so it is imported lazily.
+    from app.services import conflict_service
+
+    target = coerce_status(to_status)
     try:
+        if target is not MemoryStatus.DISPUTED:
+            await conflict_service.lock_for_lifecycle_change(session, [memory_id])
         _, transition = await _apply_transition_internal(
             session,
             memory_id,
@@ -870,6 +880,13 @@ async def transition_memory_record(
             replacement_memory_id=replacement_memory_id,
         )
         await session.flush()
+        if target is not MemoryStatus.DISPUTED:
+            await conflict_service.close_conflicts_of(
+                session,
+                memory_id,
+                actor=transition.actor or actor,
+                reason=f"Memory {memory_id} was moved to {target.value}.",
+            )
         transition_id = transition.id
         await session.commit()
     except Exception:
@@ -1020,7 +1037,11 @@ async def expire_due_memories(
             dry_run=dry_run,
         )
 
+    from app.services import conflict_service
+
     try:
+        due_ids = [memory.id for memory, _ in due]
+        await conflict_service.lock_for_lifecycle_change(session, due_ids)
         for memory, decision in due:
             details: dict[str, Any] = {
                 "operation": "expiration",
@@ -1044,6 +1065,16 @@ async def expire_due_memories(
                 metadata=details,
                 action=ACTION_EXPIRE,
                 replacement_memory_id=None,
+            )
+        await session.flush()
+        # Close conflicts only after every due memory is expired, so partners
+        # that are also due are not restored first.
+        for memory_id in due_ids:
+            await conflict_service.close_conflicts_of(
+                session,
+                memory_id,
+                actor=actor_label,
+                reason=f"Memory {memory_id} expired.",
             )
         await session.commit()
     except Exception:
@@ -1099,7 +1130,10 @@ async def soft_delete_memory(
         }
     )
 
+    from app.services import conflict_service
+
     try:
+        await conflict_service.lock_for_lifecycle_change(session, [memory_id])
         memory = await lock_memory(session, memory_id)
         memory.deleted_at = deleted_at
         memory.deleted_by = actor_label
@@ -1118,6 +1152,13 @@ async def soft_delete_memory(
             )
         )
         await increment_project_revision(session, memory.project_id)
+        await session.flush()
+        await conflict_service.close_conflicts_of(
+            session,
+            memory_id,
+            actor=actor_label,
+            reason=f"Memory {memory_id} was deleted.",
+        )
         await session.commit()
     except Exception:
         await session.rollback()

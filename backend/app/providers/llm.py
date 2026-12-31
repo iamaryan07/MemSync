@@ -209,6 +209,10 @@ def _post_json(
         raise LLMProviderResponseError("LLM provider response was not valid JSON.") from exc
 
 
+#: Ollama's own default is small enough to silently truncate extraction prompts.
+DEFAULT_CONTEXT_WINDOW = 16384
+
+
 class OllamaLLMProvider(LLMProvider):
     """Local Ollama chat API implementation (first documented provider)."""
 
@@ -221,8 +225,10 @@ class OllamaLLMProvider(LLMProvider):
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 30.0,
         api_key: str | None = None,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
     ) -> None:
         super().__init__(model=model)
+        self.context_window = context_window
         self.base_url = _validate_base_url(base_url, self.provider_name)
         self.timeout_seconds = _validate_timeout(timeout_seconds, self.provider_name)
         self._api_key = api_key.strip() if isinstance(api_key, str) and api_key.strip() else None
@@ -245,7 +251,10 @@ class OllamaLLMProvider(LLMProvider):
             ],
             "stream": False,
             "format": request.response_schema,
-            "options": {"temperature": request.temperature},
+            "options": {
+                "temperature": request.temperature,
+                "num_ctx": self.context_window,
+            },
         }
 
     def _headers(self) -> dict[str, str]:
@@ -280,6 +289,32 @@ class OllamaLLMProvider(LLMProvider):
             provider=self.provider_name,
             model=self.model,
         )
+
+
+def _strict_schema(node: Any) -> Any:
+    """Adapt a Pydantic JSON schema to OpenAI strict structured outputs.
+
+    Strict mode requires every property to be listed as required and does not
+    accept ``default``.
+    """
+    if isinstance(node, list):
+        return [_strict_schema(item) for item in node]
+    if not isinstance(node, Mapping):
+        return node
+    result: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "default":
+            continue
+        if key in ("properties", "$defs") and isinstance(value, Mapping):
+            # Keys here are names, not schema keywords.
+            result[key] = {
+                name: _strict_schema(item) for name, item in value.items()
+            }
+        else:
+            result[key] = _strict_schema(value)
+    if isinstance(result.get("properties"), dict):
+        result["required"] = list(result["properties"])
+    return result
 
 
 class OpenAICompatibleLLMProvider(LLMProvider):
@@ -320,7 +355,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                 "json_schema": {
                     "name": "memsync_llm_extraction",
                     "strict": True,
-                    "schema": request.response_schema,
+                    "schema": _strict_schema(request.response_schema),
                 },
             },
         }
@@ -456,6 +491,7 @@ def build_llm_provider(settings: Settings | None = None) -> LLMProvider | None:
             base_url=resolved.llm_base_url,
             timeout_seconds=resolved.llm_timeout_seconds,
             api_key=resolved.llm_api_key,
+            context_window=resolved.llm_context_window,
         )
     if raw in {"openai", "openai_compatible", "openai-compatible"}:
         return OpenAICompatibleLLMProvider(

@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +53,7 @@ from app.database.models import (
     Memory,
     MemoryEvidence,
     MemoryRelation,
+    MemoryVersion,
 )
 from app.providers.llm import (
     LLMProvider,
@@ -62,7 +63,7 @@ from app.providers.llm import (
     build_llm_provider,
     is_llm_configured,
 )
-from app.schemas.event import EventType
+from app.schemas.event import STOP_HOOK_ORIGIN, EventType
 from app.schemas.extraction import EventGroupActivity, ExtractionOutcomeType
 from app.schemas.llm_extraction import LLMMemoryExtraction, LLMMemoryExtractionBatch
 from app.schemas.memory import ExtractionMethod, MemoryCategory, MemoryStatus
@@ -97,6 +98,7 @@ MAX_REASON_LENGTH = 2000
 MAX_PENDING_JOB_LIMIT = 100
 DEFAULT_PENDING_JOB_LIMIT = 3
 MAX_PROMPT_MEMORIES = 100
+MIN_PARTIAL_QUOTE_LENGTH = 8
 
 #: Deterministic activity bucket for each known event type.
 ACTIVITY_BY_EVENT_TYPE: dict[str, str] = {
@@ -434,6 +436,11 @@ def _derive_candidates(
             used.add(event.id)
 
         elif event_type == EventType.TASK_COMPLETED.value:
+            if payload.get("origin") == STOP_HOOK_ORIGIN and not _text_from_payload(
+                payload, ("task",)
+            ):
+                # The assistant's last reply is chat, not a completed task.
+                continue
             text = _text_from_payload(payload, ("task", "summary"))
             if not text:
                 items.append(_Reject(event, "missing_evidence"))
@@ -479,6 +486,66 @@ async def _is_duplicate_content(
         statuses=tuple(status.value for status in MemoryStatus),
     )
     return existing is not None
+
+
+async def _consumed_event_ids(
+    session: AsyncSession, group_id: uuid.UUID, *, method: str
+) -> set[uuid.UUID]:
+    """Return events of a group that must not produce knowledge again.
+
+    An event is consumed once a pass of the same method turned it into a
+    memory (or found it already stored). An event backing a memory the user
+    deleted, edited or purged is consumed for every method, so removed or
+    corrected text is never re-extracted. Outcome rows survive purge, which
+    keeps this guarantee after the memory itself is gone.
+    """
+    rows = (
+        await session.execute(
+            select(ExtractionOutcome, ExtractionRun.method, Memory)
+            .join(ExtractionRun, ExtractionRun.id == ExtractionOutcome.run_id)
+            .outerjoin(Memory, Memory.id == ExtractionOutcome.memory_id)
+            .where(
+                ExtractionOutcome.group_id == group_id,
+                ExtractionOutcome.outcome.in_(
+                    (
+                        ExtractionOutcomeType.MEMORY_CREATED.value,
+                        ExtractionOutcomeType.DUPLICATE.value,
+                    )
+                ),
+            )
+        )
+    ).all()
+    edited: set[uuid.UUID] = set()
+    memory_ids = [memory.id for _, _, memory in rows if memory is not None]
+    if memory_ids:
+        edited = set(
+            (
+                await session.execute(
+                    select(MemoryVersion.memory_id)
+                    .where(MemoryVersion.memory_id.in_(memory_ids))
+                    .group_by(MemoryVersion.memory_id)
+                    .having(func.count(func.distinct(MemoryVersion.content)) > 1)
+                )
+            ).scalars()
+        )
+
+    consumed: set[uuid.UUID] = set()
+    for outcome, run_method, memory in rows:
+        created = outcome.outcome == ExtractionOutcomeType.MEMORY_CREATED.value
+        withdrawn = created and (
+            memory is None or memory.deleted_at is not None or memory.id in edited
+        )
+        if run_method != method and not withdrawn:
+            continue
+        if outcome.event_id is not None:
+            consumed.add(outcome.event_id)
+        for raw in outcome.outcome_metadata.get("evidence_event_ids", ()):
+            consumed.add(uuid.UUID(raw))
+    return consumed
+
+
+def _evidence_ids(events: Sequence[Event]) -> list[str]:
+    return [str(event.id) for event in events]
 
 
 async def _detect_new_conflicts(
@@ -742,6 +809,7 @@ async def process_group(
         await session.flush()
 
     activation = build_activation_policy(settings)
+    consumed = await _consumed_event_ids(session, group_id, method=method)
     outcome_rows: list[ExtractionOutcome] = []
     created_memory_ids: list[uuid.UUID] = []
     created_normalized: set[str] = set()
@@ -786,7 +854,8 @@ async def process_group(
         safe_content = redact_text(item.content)
         safe_quote = redact_text(item.quote)[:MAX_QUOTE_LENGTH]
         normalized = normalize_content(safe_content)
-        if await _is_duplicate_content(
+        already_extracted = any(event.id in consumed for event in item.evidence_events)
+        if already_extracted or await _is_duplicate_content(
             session, group.project_id, normalized, created_normalized
         ):
             duplicate_count += 1
@@ -801,7 +870,14 @@ async def process_group(
                     category=item.category,
                     memory_type=item.memory_type,
                     confidence=item.confidence,
-                    reason="duplicate of an existing project memory",
+                    reason=(
+                        "source event already extracted"
+                        if already_extracted
+                        else "duplicate of an existing project memory"
+                    ),
+                    outcome_metadata={
+                        "evidence_event_ids": _evidence_ids(item.evidence_events)
+                    },
                 )
             )
             continue
@@ -883,7 +959,10 @@ async def process_group(
                 category=item.category,
                 memory_type=item.memory_type,
                 confidence=item.confidence,
-                outcome_metadata={"auto_activated": auto_activated},
+                outcome_metadata={
+                    "auto_activated": auto_activated,
+                    "evidence_event_ids": _evidence_ids(item.evidence_events),
+                },
             )
         )
 
@@ -1021,8 +1100,8 @@ async def run_inline_extraction(
 ) -> PendingJobsResult | None:
     """Failure-isolated lightweight deterministic processing after commit.
 
-    Runs at most one pending extraction job for the project on the caller's
-    session. Any error — including database failures — is logged, rolled
+    Runs a small batch of pending extraction jobs for the project on the
+    caller's session, so retries and backlog drain while events keep arriving. Any error — including database failures — is logged, rolled
     back and swallowed so event recording never fails because of extraction.
     Durable jobs guarantee the work is retried later.
     """
@@ -1031,7 +1110,7 @@ async def run_inline_extraction(
             session,
             INLINE_WORKER_ID,
             project_id=project_id,
-            limit=1,
+            limit=DEFAULT_PENDING_JOB_LIMIT,
             now=now,
             settings=settings,
         )
@@ -1071,22 +1150,30 @@ def should_enqueue_llm_extraction(settings: Settings | None = None) -> bool:
     return is_llm_configured(settings)
 
 
-def _event_searchable_text(event: Event) -> str:
-    """Flatten an event's payload into normalized text for quote verification."""
-    parts: list[str] = [str(event.event_type)]
+def _quote_matches_event(event: Event, quote: str) -> bool:
+    """Return True when ``quote`` is real evidence from the event's payload.
 
-    def _collect(value: Any) -> None:
+    The quote must equal one payload string, or be a run of whole tokens inside
+    one of at least ``MIN_PARTIAL_QUOTE_LENGTH`` characters.
+    """
+    needle = deduplication_service.normalize_memory_content(quote)
+    if not needle:
+        return False
+
+    def _matches(value: Any) -> bool:
         if isinstance(value, str):
-            parts.append(redact_text(value))
-        elif isinstance(value, Mapping):
-            for item in value.values():
-                _collect(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                _collect(item)
+            text = deduplication_service.normalize_memory_content(redact_text(value))
+            return needle == text or (
+                len(needle) >= MIN_PARTIAL_QUOTE_LENGTH
+                and f" {needle} " in f" {text} "
+            )
+        if isinstance(value, Mapping):
+            return any(_matches(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(_matches(item) for item in value)
+        return False
 
-    _collect(event.payload if isinstance(event.payload, Mapping) else {})
-    return normalize_content(" ".join(parts))
+    return _matches(event.payload if isinstance(event.payload, Mapping) else {})
 
 
 def _validation_error_summary(exc: ValidationError) -> str:
@@ -1261,53 +1348,93 @@ async def process_group_with_llm(
         else str(resolved_settings.llm_model or "").strip()
     )
 
-    group = await session.scalar(
-        select(EventGroup)
-        .where(EventGroup.id == group_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if group is None:
-        raise NotFoundError(f"Event group {group_id} not found.")
+    method = ExtractionMethod.LLM.value
 
-    events = list(
-        (
-            await session.execute(
-                select(Event)
-                .join(EventGroupMember, EventGroupMember.event_id == Event.id)
-                .where(EventGroupMember.group_id == group_id)
-                .order_by(Event.timestamp, Event.id)
-            )
+    async def _load_group(*, lock: bool) -> tuple[EventGroup, list[Event]]:
+        statement = select(EventGroup).where(EventGroup.id == group_id)
+        if lock:
+            statement = statement.with_for_update()
+        found = await session.scalar(
+            statement.execution_options(populate_existing=True)
         )
-        .scalars()
-        .all()
+        if found is None:
+            raise NotFoundError(f"Event group {group_id} not found.")
+        members = await session.execute(
+            select(Event)
+            .join(EventGroupMember, EventGroupMember.event_id == Event.id)
+            .where(EventGroupMember.group_id == group_id)
+            .order_by(Event.timestamp, Event.id)
+        )
+        return found, list(members.scalars().all())
+
+    async def _find_run(run_key: str) -> ExtractionRun | None:
+        return await session.scalar(
+            select(ExtractionRun)
+            .where(
+                ExtractionRun.group_id == group_id,
+                ExtractionRun.run_key == run_key,
+            )
+            .execution_options(populate_existing=True)
+        )
+
+    def _replayed(existing: ExtractionRun) -> LLMExtractionResult:
+        return LLMExtractionResult(
+            run_id=existing.id,
+            group_id=group_id,
+            project_id=existing.project_id,
+            provider_name=provider_name,
+            model=provider_model,
+            idempotent=True,
+        )
+
+    # Phase 1: read without locking or writing anything, so event recording
+    # (which locks the group row) is never blocked while the provider runs.
+    group, events = await _load_group(lock=False)
+    run_key = build_run_key(
+        [event.id for event in events],
+        method=f"{method}:{provider_name}:{provider_model}",
     )
+    existing_run = await _find_run(run_key)
+    if existing_run is not None and existing_run.status == "completed":
+        return _replayed(existing_run)
+
     valid_events = [event for event in events if event.project_id == group.project_id]
     mismatched_events = [
         event for event in events if event.project_id != group.project_id
     ]
     valid_by_id = {str(event.id): event for event in valid_events}
 
-    method = ExtractionMethod.LLM.value
-    run_key = build_run_key(
-        [event.id for event in events],
-        method=f"{method}:{provider_name}:{provider_model}",
-    )
-    existing_run = await session.scalar(
-        select(ExtractionRun).where(
-            ExtractionRun.group_id == group_id,
-            ExtractionRun.run_key == run_key,
+    response: LLMResponse | None = None
+    provider_failure: str | None = None
+    if provider is None:
+        provider_failure = (
+            redact_text(provider_unavailable_reason).strip()
+            if isinstance(provider_unavailable_reason, str)
+            and provider_unavailable_reason.strip()
+            else "LLM provider is disabled or unavailable."
         )
-    )
+    else:
+        request = await _build_llm_request(
+            session,
+            group,
+            valid_events,
+            mismatched_count=len(mismatched_events),
+        )
+        try:
+            response = await provider.generate(request)
+            if not isinstance(response, LLMResponse):
+                raise LLMProviderResponseError(
+                    "LLM provider returned an unsupported response object."
+                )
+        except Exception as exc:
+            provider_failure = _provider_error_reason(exc)
+
+    # Phase 2: lock the group and write. The run covers the events that were
+    # sent to the provider; later events have their own queued job.
+    group, _ = await _load_group(lock=True)
+    existing_run = await _find_run(run_key)
     if existing_run is not None and existing_run.status == "completed":
-        return LLMExtractionResult(
-            run_id=existing_run.id,
-            group_id=group_id,
-            project_id=group.project_id,
-            provider_name=provider_name,
-            model=provider_model,
-            idempotent=True,
-        )
+        return _replayed(existing_run)
 
     if existing_run is not None:
         await session.execute(
@@ -1403,32 +1530,9 @@ async def process_group_with_llm(
             validation_error=validation_error,
         )
 
-    if provider is None:
-        reason = (
-            redact_text(provider_unavailable_reason).strip()
-            if isinstance(provider_unavailable_reason, str)
-            and provider_unavailable_reason.strip()
-            else "LLM provider is disabled or unavailable."
-        )
+    if provider_failure is not None or response is None:
         return await _fail_with_fallback(
-            provider_error=reason, validation_error=None
-        )
-
-    request = await _build_llm_request(
-        session,
-        group,
-        valid_events,
-        mismatched_count=len(mismatched_events),
-    )
-    try:
-        response = await provider.generate(request)
-        if not isinstance(response, LLMResponse):
-            raise LLMProviderResponseError(
-                "LLM provider returned an unsupported response object."
-            )
-    except Exception as exc:
-        return await _fail_with_fallback(
-            provider_error=_provider_error_reason(exc), validation_error=None
+            provider_error=provider_failure, validation_error=None
         )
 
     validation_error: str | None = None
@@ -1506,6 +1610,7 @@ async def process_group_with_llm(
         }
 
     activation = build_activation_policy(resolved_settings)
+    consumed = await _consumed_event_ids(session, group_id, method=method)
     created_memory_ids: list[uuid.UUID] = []
     created_normalized: set[str] = set()
     referenced_event_ids: set[str] = set()
@@ -1545,8 +1650,7 @@ async def process_group_with_llm(
                     rejection_reason = "missing_evidence"
                 break
             safe_quote = redact_text(reference.quote)[:MAX_QUOTE_LENGTH]
-            normalized_quote = normalize_content(safe_quote)
-            if not normalized_quote or normalized_quote not in _event_searchable_text(event):
+            if not _quote_matches_event(event, safe_quote):
                 rejection_reason = "evidence quote does not match source event"
                 break
             referenced_event_ids.add(reference_key)
@@ -1599,7 +1703,8 @@ async def process_group_with_llm(
             continue
 
         normalized = normalize_content(safe_content)
-        if await _is_duplicate_content(
+        already_extracted = all(event.id in consumed for event in evidence_events)
+        if already_extracted or await _is_duplicate_content(
             session, group.project_id, normalized, created_normalized
         ):
             duplicate_count += 1
@@ -1614,10 +1719,15 @@ async def process_group_with_llm(
                     category=item.category.value,
                     memory_type=item.memory_type.value,
                     confidence=float(item.confidence),
-                    reason="duplicate of an existing project memory",
+                    reason=(
+                        "source event already extracted"
+                        if already_extracted
+                        else "duplicate of an existing project memory"
+                    ),
                     outcome_metadata={
                         **base_metadata,
                         "llm_validated": True,
+                        "evidence_event_ids": _evidence_ids(evidence_events),
                     },
                 )
             )
@@ -1724,6 +1834,7 @@ async def process_group_with_llm(
                     "auto_activated": auto_activated,
                     "llm_validated": True,
                     "evidence_count": len(evidence_events),
+                    "evidence_event_ids": _evidence_ids(evidence_events),
                     "relationships_created": len(validated_relationships),
                 },
             )

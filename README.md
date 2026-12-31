@@ -145,9 +145,11 @@ in migration `0005_phase2_conflicts`, `deduplication_service`,
 - Optional LLM analysis is validated against both memories and is advisory
   only.
 
-Extraction checks new candidates for conflicts after committing them; explicit
-saves are checked when `conflict_service.detect_conflicts` is called. There is
-no HTTP, MCP or CLI surface for conflicts yet. See
+Extraction checks new candidates, and explicit saves and updates check the
+written memory, after committing. Two contradicting explicit saves are therefore
+both marked `disputed` and leave default search and context. Deleting, expiring,
+superseding or activating one side dismisses the conflict and restores the
+other. There is no HTTP, MCP or CLI surface for resolving conflicts yet. See
 `docs/phase2/milestone-8-deduplication-conflicts.md`.
 
 Embedding providers, hybrid retrieval, context assembly, consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
@@ -232,6 +234,7 @@ data).
 | `memsync connect claude` | Write and verify the Claude Code user-scope MCP server entry and hook entries. |
 | `memsync connect codex` | Write and verify the Codex user-scope MCP server entry and hook entries, and print the Codex `/hooks` trust reminder. |
 | `memsync status` | Show local config, database/schema, project counts, current-directory project, and Claude/Codex integration summaries. |
+| `memsync jobs process` | Process queued extraction jobs, including optional LLM extraction (`--limit`, default 20). |
 | `memsync doctor` | Run diagnostics for config, environment file, database connection/schema, MCP stdio handshake + 5 tools, agent MCP configs and agent hook commands. |
 | `memsync version` | Print the CLI version. |
 
@@ -298,6 +301,7 @@ them. Later milestones wire the retrieval/context settings into their services.
 | `MEMSYNC_LLM_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible endpoint (or OpenAI-compatible base URL). |
 | `MEMSYNC_LLM_API_KEY` | unset | Optional bearer key for an explicitly configured provider; never logged or stored in memories. |
 | `MEMSYNC_LLM_TIMEOUT_SECONDS` | `30` | LLM request timeout. |
+| `MEMSYNC_LLM_CONTEXT_WINDOW` | `16384` | Context window (`num_ctx`) requested from Ollama. |
 | `MEMSYNC_EMBEDDING_PROVIDER` | `disabled` | Optional embedding provider; semantic retrieval stays off while disabled. |
 | `MEMSYNC_EMBEDDING_MODEL` | empty | Optional embedding model identity stored with vectors. |
 | `MEMSYNC_EMBEDDING_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama-compatible embedding endpoint. |
@@ -318,8 +322,8 @@ To opt into local Ollama, set `MEMSYNC_LLM_PROVIDER=ollama` and
 OpenAI-compatible endpoint uses `MEMSYNC_LLM_PROVIDER=openai_compatible` with
 its base URL, model and optional API key. When enabled, event recording
 enqueues durable `llm_extract_events` jobs; `extraction_service.process_pending_llm_jobs`
-is the explicit worker path that validates structured output and falls back to
-deterministic extraction on provider failure. See
+is the explicit worker path (run it with `memsync jobs process`) that validates
+structured output and falls back to deterministic extraction on provider failure. See
 `docs/phase2/milestone-7-optional-llm-extraction.md`.
 
 Docker Compose binds PostgreSQL to `127.0.0.1:${POSTGRES_PORT:-5432}:5432` and
@@ -621,7 +625,7 @@ Claude adapter mapping (verified against Claude Code 2.1.224 hook payloads):
 | `SessionStart` | `session_started` (with source/model if present) + injected bounded project context |
 | `PostToolUse` for `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_modified` with file path and tool name (no file content) |
 | `PostToolUseFailure` for `Bash` (non-interrupt) | `error_encountered` with bounded, redacted error text and tool name |
-| `Stop` | `task_completed` with bounded, redacted summary |
+| `Stop` | `task_completed` with bounded, redacted summary (not extracted as a memory) |
 | `SessionEnd` | `session_ended` with reason |
 
 After connecting, restart Claude Code and verify with `claude mcp get memsync`
@@ -713,7 +717,7 @@ Codex adapter mapping:
 |---|---|
 | `SessionStart` | `session_started` (with source/model if present) + injected bounded project context |
 | `PostToolUse` for `apply_patch` | `file_modified` with the list of added/updated/deleted/moved paths extracted from patch headers; patch contents are never stored |
-| `Stop` | `task_completed` with bounded, redacted summary (deterministic per turn when `turn_id` is present) |
+| `Stop` | `task_completed` with bounded, redacted summary (deterministic per turn when `turn_id` is present; not extracted as a memory) |
 | `SessionEnd` | `session_ended` with reason |
 
 After connecting, restart Codex and verify with `codex mcp list` or `/mcp` (and
@@ -795,9 +799,9 @@ stay on the local loopback interface unless protected externally. See
 `docs/phase2/milestone-4-expiration-deletion-retention.md`.
 
 Milestones 5–7 add no new HTTP, MCP or CLI endpoints; durable processing
-jobs, event groups, extraction runs/outcomes and optional LLM provider workers
-are managed through the service layer and inspected in PostgreSQL/tests until
-later worker-interface milestones. Recording an event now enqueues extraction
+jobs, event groups and extraction runs/outcomes are managed through the service
+layer and inspected in PostgreSQL/tests until later milestones; queued jobs can
+be run with `memsync jobs process`. Recording an event now enqueues extraction
 work, optionally enqueues an isolated durable LLM job when a provider is
 configured, and triggers lightweight deterministic processing after commit;
 provider/enqueue failures never block event recording.
