@@ -660,6 +660,7 @@ async def _apply_transition_internal(
     metadata: Mapping[str, Any] | None,
     action: str | None,
     replacement_memory_id: uuid.UUID | None,
+    restoring: bool = False,
 ) -> tuple[Memory, MemoryLifecycleTransition]:
     target = coerce_status(to_status)
     expected = normalize_expected_version(expected_version)
@@ -681,7 +682,13 @@ async def _apply_transition_internal(
             f"Memory {memory_id} version conflict: expected version {expected}, "
             f"current version {memory.version}."
         )
-    validate_transition(memory.status, target)
+    if not restoring:
+        validate_transition(memory.status, target)
+    elif (memory.status, target) != (
+        MemoryStatus.DISPUTED.value,
+        MemoryStatus.CANDIDATE,
+    ):
+        raise ConflictError("Only a disputed memory can be restored to candidate.")
 
     replacement: Memory | None = None
     if replacement_memory_id is not None:
@@ -775,6 +782,66 @@ async def apply_transition(
         replacement_memory_id=replacement_memory_id,
     )
     return memory
+
+
+async def apply_transition_record(
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    to_status: MemoryStatus | str,
+    *,
+    actor: str = "system",
+    reason: str | None = None,
+    expected_version: int | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    action: str | None = None,
+    replacement_memory_id: uuid.UUID | None = None,
+) -> tuple[Memory, MemoryLifecycleTransition]:
+    """Apply a lifecycle transition without committing, returning the audit row.
+
+    This is the multi-step transactional counterpart of ``apply_transition``:
+    callers that must atomically combine a lifecycle transition with their own
+    records (for example conflict resolution) can stage both writes in one
+    transaction and commit once.
+    """
+    return await _apply_transition_internal(
+        session,
+        memory_id,
+        to_status,
+        actor=actor,
+        reason=reason,
+        expected_version=expected_version,
+        metadata=metadata,
+        action=action,
+        replacement_memory_id=replacement_memory_id,
+    )
+
+
+async def restore_disputed_candidate_record(
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    *,
+    actor: str = "system",
+    reason: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[Memory, MemoryLifecycleTransition]:
+    """Undo a dismissed dispute on a former candidate, without committing.
+
+    ``disputed -> candidate`` is deliberately absent from
+    ``VALID_TRANSITIONS``: callers cannot request it, only conflict dismissal
+    uses it so that a false positive never activates an unreviewed candidate.
+    """
+    return await _apply_transition_internal(
+        session,
+        memory_id,
+        MemoryStatus.CANDIDATE,
+        actor=actor,
+        reason=reason,
+        expected_version=None,
+        metadata=metadata,
+        action="restore",
+        replacement_memory_id=None,
+        restoring=True,
+    )
 
 
 async def transition_memory_record(

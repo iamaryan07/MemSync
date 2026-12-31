@@ -17,6 +17,7 @@ Phase 2 additions:
 - processing_jobs: durable PostgreSQL-backed processing job/outbox state.
 - event_groups/event_group_members: deterministic activity grouping of events.
 - extraction_runs/extraction_outcomes: idempotent extraction run bookkeeping.
+- memory_conflicts: conflicting memory pairs, resolution state and audit metadata.
 """
 
 from __future__ import annotations
@@ -504,6 +505,121 @@ class MemoryRelation(Base):
     to_memory: Mapped[Memory] = relationship(
         foreign_keys=[to_memory_id], back_populates="relations_to"
     )
+
+
+class MemoryConflict(Base):
+    """A detected contradiction between two project memories.
+
+    Both memories are always preserved. Unresolved conflicts have status
+    ``disputed``; every side without strictly stronger verification is marked
+    ``disputed`` through the lifecycle service. Resolving a conflict supersedes at most one side and
+    keeps the other as the active replacement. ``version`` provides optimistic
+    locking for concurrent resolutions.
+    """
+
+    __tablename__ = "memory_conflicts"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "older_memory_id",
+            "newer_memory_id",
+            "conflict_type",
+            name="uq_memory_conflicts_project_pair_type",
+        ),
+        CheckConstraint(
+            "older_memory_id <> newer_memory_id", name="memories_differ"
+        ),
+        CheckConstraint(
+            "conflict_type IN ('contradiction', 'duplicate', 'supersession', "
+            "'temporal', 'other')",
+            name="conflict_type_valid",
+        ),
+        CheckConstraint(
+            "status IN ('disputed', 'resolved', 'dismissed')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "resolution IS NULL OR resolution IN ('supersede_older', "
+            "'supersede_newer', 'keep_both', 'dismiss')",
+            name="resolution_valid",
+        ),
+        CheckConstraint(
+            "detected_by IN ('deterministic', 'llm', 'manual')",
+            name="detected_by_valid",
+        ),
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
+            name="confidence_range",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        Index(
+            "ix_memory_conflicts_project_status", "project_id", "status"
+        ),
+        Index("ix_memory_conflicts_older_memory", "older_memory_id"),
+        Index("ix_memory_conflicts_newer_memory", "newer_memory_id"),
+        Index(
+            "ix_memory_conflicts_project_created", "project_id", "created_at"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    older_memory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("memories.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    newer_memory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("memories.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    conflict_type: Mapped[str] = mapped_column(
+        String(50),
+        nullable=False,
+        default="contradiction",
+        server_default=text("'contradiction'"),
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="disputed",
+        server_default=text("'disputed'"),
+    )
+    resolution: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    detected_by: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="deterministic",
+        server_default=text("'deterministic'"),
+    )
+    rule: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Double, nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    resolution_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    conflict_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
+
+    older_memory: Mapped[Memory] = relationship(foreign_keys=[older_memory_id])
+    newer_memory: Mapped[Memory] = relationship(foreign_keys=[newer_memory_id])
 
 
 class MemoryEvidence(Base):

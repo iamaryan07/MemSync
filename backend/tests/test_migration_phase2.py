@@ -17,20 +17,23 @@ from typing import Any
 import asyncpg
 import pytest
 from alembic import command as alembic_command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config as AlembicConfig
+from alembic.runtime.migration import MigrationContext
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import REPO_ROOT
-from app.database.models import OPENCODE_AGENT_ID
+from app.database.models import OPENCODE_AGENT_ID, Base
 
 MIGRATION_DATABASE_NAME = "memsync_migration_test"
 PHASE1_REVISION = "0001_initial_schema"
 PHASE2_REVISION = "0002_phase2_memory_schema"
 PHASE3_REVISION = "0003_phase2_processing_jobs"
 PHASE4_REVISION = "0004_phase2_extraction"
-HEAD_REVISION = PHASE4_REVISION
+PHASE5_REVISION = "0005_phase2_conflicts"
+HEAD_REVISION = PHASE5_REVISION
 
 
 def _alembic_config(database_url: str) -> AlembicConfig:
@@ -1287,3 +1290,35 @@ def test_extraction_migration_downgrade_to_phase3(
             await engine.dispose()
 
     asyncio.run(_check_recreated())
+
+
+def test_conflict_migration_downgrade_and_matches_models(
+    migration_database_url: str,
+) -> None:
+    config = _alembic_config(migration_database_url)
+    alembic_command.upgrade(config, "head")
+
+    def _diff(connection: Any) -> list[Any]:
+        context = MigrationContext.configure(connection)
+        return [
+            item
+            for item in compare_metadata(context, Base.metadata)
+            if "memory_conflicts" in repr(item)
+        ]
+
+    async def _inspect() -> tuple[bool, list[Any]]:
+        engine = create_async_engine(migration_database_url, pool_pre_ping=True)
+        try:
+            async with engine.connect() as conn:
+                exists = await conn.scalar(
+                    text("SELECT to_regclass('public.memory_conflicts') IS NOT NULL")
+                )
+                return exists, await conn.run_sync(_diff) if exists else []
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(_inspect()) == (True, [])
+    alembic_command.downgrade(config, PHASE4_REVISION)
+    assert asyncio.run(_inspect()) == (False, [])
+    alembic_command.upgrade(config, "head")
+    assert asyncio.run(_inspect()) == (True, [])

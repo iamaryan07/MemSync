@@ -41,6 +41,7 @@ EXPECTED_TABLES = {
     "event_group_members",
     "extraction_runs",
     "extraction_outcomes",
+    "memory_conflicts",
 }
 
 

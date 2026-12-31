@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,8 +65,13 @@ from app.providers.llm import (
 from app.schemas.event import EventType
 from app.schemas.extraction import EventGroupActivity, ExtractionOutcomeType
 from app.schemas.llm_extraction import LLMMemoryExtraction, LLMMemoryExtractionBatch
-from app.schemas.memory import ExtractionMethod, MemoryCategory, MemoryStatus, MemoryType
-from app.services import lifecycle_service, processing_job_service
+from app.schemas.memory import ExtractionMethod, MemoryCategory, MemoryStatus
+from app.services import (
+    conflict_service,
+    deduplication_service,
+    lifecycle_service,
+    processing_job_service,
+)
 
 logger = get_logger(__name__)
 
@@ -467,19 +472,42 @@ async def _is_duplicate_content(
         return True
     if normalized in created_in_run:
         return True
-    existing = await session.scalar(
-        select(Memory.id)
-        .where(
-            Memory.project_id == project_id,
-            Memory.deleted_at.is_(None),
-            func.lower(
-                func.regexp_replace(Memory.content, r"\s+", " ", "g")
-            )
-            == normalized,
-        )
-        .limit(1)
+    existing = await deduplication_service.exact_duplicate_exists(
+        session,
+        project_id,
+        normalized,
+        statuses=tuple(status.value for status in MemoryStatus),
     )
     return existing is not None
+
+
+async def _detect_new_conflicts(
+    session: AsyncSession,
+    memory_ids: Sequence[uuid.UUID],
+    *,
+    settings: Settings | None,
+) -> None:
+    """Failure-isolated conflict detection for newly committed candidates.
+
+    Runs after the job commits, so a detection error never loses extracted
+    memories; ``conflict_service.detect_conflicts`` can be rerun at any time.
+    """
+    for memory_id in memory_ids:
+        try:
+            project_id = await session.scalar(
+                select(Memory.project_id).where(Memory.id == memory_id)
+            )
+            if project_id is not None:
+                await conflict_service.detect_conflicts(
+                    session, project_id, memory_id=memory_id, settings=settings
+                )
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(
+                "Conflict detection failed for memory %s: %s",
+                memory_id,
+                redact_text(str(exc))[:300],
+            )
 
 
 async def assign_event_to_group(
@@ -952,6 +980,9 @@ async def process_pending_jobs(
             )
             completed.append(job_id)
             created.extend(result.created_memory_ids)
+            await _detect_new_conflicts(
+                session, result.created_memory_ids, settings=settings
+            )
         except NotFoundError as exc:
             # The savepoint rolled back any extraction work; the claim itself
             # was committed by claim_next_job, so the job can be failed now.
@@ -1859,6 +1890,7 @@ async def process_pending_llm_jobs(
                 )
                 break
 
+    await _detect_new_conflicts(session, created, settings=settings)
     return PendingJobsResult(
         claimed_count=claimed_count,
         completed_job_ids=tuple(completed),

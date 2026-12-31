@@ -18,7 +18,8 @@ telemetry or frontend are required.
 - **PostgreSQL 17 + pgvector** via Docker Compose, exposed on `127.0.0.1` only
   with a persistent Docker volume. Schema managed by Alembic (Phase 1 baseline
   plus Phase 2 migrations `0002_phase2_memory_schema`,
-  `0003_phase2_processing_jobs` and `0004_phase2_extraction`).
+  `0003_phase2_processing_jobs`, `0004_phase2_extraction` and
+  `0005_phase2_conflicts`).
 - **Universal event system** with validation, normalization, project/session
   association, race-safe duplicate prevention (`event_id` unique) and secret
   redaction before persistence.
@@ -125,8 +126,31 @@ processing without affecting event recording. Prompt/output/error data is
 redacted and provider credentials are never persisted or logged. See
 `docs/phase2/milestone-7-optional-llm-extraction.md`.
 
-Embedding providers, hybrid retrieval, context assembly, conflict resolution,
-consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
+Milestone 8 adds duplicate detection, conflict records and conflict resolution
+in migration `0005_phase2_conflicts`, `deduplication_service`,
+`conflict_service` and `conflict_llm_service`:
+
+- **Duplicates** are found by normalized exact match, lexical similarity,
+  stemmed PostgreSQL full-text overlap and, only within the same embedding
+  provider/model, vector distance. Detection is read-only.
+- **Contradictions** are flagged deterministically when two same-category,
+  non-episodic memories differ only by a negation, a numeric value or a
+  mutually exclusive term. Other pairs can be recorded manually.
+- **Evidence decides**: a newer active memory that is user-confirmed (or
+  corroborated by two or more events) supersedes a weaker older one. Otherwise
+  each side that is not strictly stronger is marked `disputed`, so an
+  unverified claim never hides verified knowledge.
+- **Resolution** (`supersede_older`, `supersede_newer`, `keep_both`,
+  `dismiss`) checks optional expected versions and never rewrites content.
+- Optional LLM analysis is validated against both memories and is advisory
+  only.
+
+Extraction checks new candidates for conflicts after committing them; explicit
+saves are checked when `conflict_service.detect_conflicts` is called. There is
+no HTTP, MCP or CLI surface for conflicts yet. See
+`docs/phase2/milestone-8-deduplication-conflicts.md`.
+
+Embedding providers, hybrid retrieval, context assembly, consolidation, expanded MCP/CLI interfaces, instruction and hook enhancements
 remain upcoming Phase 2 milestones.
 
 ## Stack
@@ -421,6 +445,11 @@ LLM work uses a separate durable `llm_extract_events` job processed by
 `extraction_service.process_pending_llm_jobs`, while deterministic extraction
 remains the provider-free default and fallback. No LLM or embedding provider
 is required.
+
+`0005_phase2_conflicts` adds `memory_conflicts`: the older/newer memory pair,
+conflict type, status (`disputed`, `resolved`, `dismissed`), resolution and
+audit fields, an optimistic-lock `version` and JSONB metadata, unique per
+project, pair and type.
 
 ### Universal events and privacy
 
@@ -844,6 +873,13 @@ lifecycle, retry/backoff/terminal failure, invalid-output handling and
 deterministic fallback when providers are unavailable or disabled. See
 `docs/phase2/milestone-7-optional-llm-extraction.md`.
 
+`backend/tests/test_deduplication_service.py` and
+`backend/tests/test_conflict_service.py` cover duplicate detection, embedding
+space isolation, contradiction rules, evidence-based supersession, disputes,
+resolution, optimistic locking (including real concurrent connections) and
+validated LLM proposals. See
+`docs/phase2/milestone-8-deduplication-conflicts.md`.
+
 Acceptance tests for Phase 1 Tests 1–7 live in
 `backend/tests/test_acceptance.py`:
 
@@ -897,12 +933,15 @@ honestly:
   or scheduler, and no HTTP/MCP/CLI inspection surface for groups/runs or LLM
   jobs. Automated tests use a deterministic test provider and mocked transport
   rather than a live Ollama server. Embedding providers, hybrid retrieval,
-  conflict resolution, consolidation, layered context assembly and expanded
-  MCP/CLI administration are delivered by later Phase 2 milestones. Search
+  consolidation, layered context assembly and expanded
+  MCP/CLI administration (including conflict inspection/resolution) are
+  delivered by later Phase 2 milestones. Search
   remains deterministic literal term matching for now, and embeddings are
   stored only if explicitly supplied and are not generated. LLM duplicate
-  suppression is exact after normalization; near-duplicate/conflict resolution
-  and consolidation are later milestones.
+  suppression is exact after normalization; near-duplicates are reported, not
+  merged (consolidation is a later milestone). Contradiction rules are
+  English-only, compare whole memory contents and miss paraphrased
+  contradictions.
 - Expiration and retention sweeps are not run by a background scheduler yet;
   invoke the lifecycle service or admin endpoints when running maintenance.
   Semantic expiration is disabled by default. Purge is explicit and irreversible
