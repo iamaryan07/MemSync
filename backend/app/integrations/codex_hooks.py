@@ -26,6 +26,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from app.agents.hook_timeouts import CODEX_HOOK_TIMEOUTS
 from app.core.exceptions import IntegrationError
 from app.integrations.codex import codex_config_dir
 from app.integrations.hook_config import (
@@ -43,11 +44,10 @@ from app.integrations.mcp_config import (
 
 #: (event name, matcher or ``None`` for all occurrences, timeout seconds)
 CODEX_HOOK_SPECS: tuple[tuple[str, str | None, int], ...] = (
-    ("SessionStart", "startup|resume|clear|compact|fork", 15),
-    ("PostToolUse", "apply_patch", 10),
-    ("Stop", None, 15),
-    # Codex caps SessionEnd hook timeouts at 3 seconds (default 1 second).
-    ("SessionEnd", None, 3),
+    ("SessionStart", "startup|resume|clear|compact|fork", CODEX_HOOK_TIMEOUTS["SessionStart"]),
+    ("PostToolUse", "apply_patch", CODEX_HOOK_TIMEOUTS["PostToolUse"]),
+    ("Stop", None, CODEX_HOOK_TIMEOUTS["Stop"]),
+    ("SessionEnd", None, CODEX_HOOK_TIMEOUTS["SessionEnd"]),
 )
 CODEX_HOOK_EVENTS: tuple[str, ...] = tuple(
     name for name, _matcher, _timeout in CODEX_HOOK_SPECS

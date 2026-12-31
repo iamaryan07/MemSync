@@ -23,9 +23,12 @@ from typing import Any
 
 from app.agents.base import AgentAdapter, AgentHookResult, EventDraft
 from app.core.exceptions import InvalidDataError
+from app.core.redaction import redact_text
 from app.schemas.event import STOP_HOOK_ORIGIN, EventType
 
 MAX_ERROR_CHARS = 2000
+#: Failure text is often command output: keep only its first and last lines.
+MAX_ERROR_LINES = 4
 MAX_SUMMARY_CHARS = 4000
 
 #: Built-in Claude Code tools that modify files, mapped to their input path field.
@@ -51,6 +54,15 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit].rstrip() + " …[truncated]"
+
+
+def _error_excerpt(text: str) -> str:
+    """Shorten a tool failure so bulk terminal output is never stored."""
+    # Redact first: cutting lines could hide a multi-line secret from redaction.
+    lines = [line.rstrip() for line in redact_text(text).splitlines() if line.strip()]
+    if len(lines) > MAX_ERROR_LINES:
+        lines = [lines[0], "…", *lines[-(MAX_ERROR_LINES - 1) :]]
+    return _truncate("\n".join(lines), MAX_ERROR_CHARS)
 
 
 def _scoped_event_id(*parts: str) -> str:
@@ -225,7 +237,7 @@ class ClaudeAdapter(AgentAdapter):
                 event_type=EventType.ERROR_ENCOUNTERED,
                 payload={
                     "tool": tool_name,
-                    "error": _truncate(error_text, MAX_ERROR_CHARS),
+                    "error": _error_excerpt(error_text),
                 },
                 timestamp=timestamp,
             ),

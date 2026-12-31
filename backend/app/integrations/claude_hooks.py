@@ -14,6 +14,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from app.agents.hook_timeouts import CLAUDE_HOOK_TIMEOUTS
 from app.core.exceptions import IntegrationError
 from app.integrations.hook_config import (
     HookConfigState,
@@ -31,11 +32,11 @@ from app.integrations.mcp_config import (
 
 #: (event name, matcher or ``None`` for all occurrences, timeout seconds)
 CLAUDE_HOOK_SPECS: tuple[tuple[str, str | None, int], ...] = (
-    ("SessionStart", "startup|resume|clear|compact|fork", 15),
-    ("PostToolUse", "Write|Edit|MultiEdit|NotebookEdit", 10),
-    ("PostToolUseFailure", "Bash", 10),
-    ("Stop", None, 15),
-    ("SessionEnd", None, 10),
+    ("SessionStart", "startup|resume|clear|compact|fork", CLAUDE_HOOK_TIMEOUTS["SessionStart"]),
+    ("PostToolUse", "Write|Edit|MultiEdit|NotebookEdit", CLAUDE_HOOK_TIMEOUTS["PostToolUse"]),
+    ("PostToolUseFailure", "Bash", CLAUDE_HOOK_TIMEOUTS["PostToolUseFailure"]),
+    ("Stop", None, CLAUDE_HOOK_TIMEOUTS["Stop"]),
+    ("SessionEnd", None, CLAUDE_HOOK_TIMEOUTS["SessionEnd"]),
 )
 CLAUDE_HOOK_EVENTS: tuple[str, ...] = tuple(name for name, _matcher, _timeout in CLAUDE_HOOK_SPECS)
 

@@ -203,8 +203,11 @@ Milestone 15 adds instruction templates for Claude Code, Codex and OpenCode
 and a safe OpenCode project setup. No schema change. See
 `docs/phase2/milestone-15-instructions-opencode.md`.
 
-Hook enhancements and end-to-end verification remain upcoming Phase 2
-milestones.
+Milestone 16 bounds Claude Code and Codex hooks by their installed timeouts and
+drains queued deterministic extraction at `Stop` and `SessionEnd`. No schema
+change and no reconnect needed. See `docs/phase2/milestone-16-hook-lifecycle.md`.
+
+End-to-end verification remains the final Phase 2 milestone.
 
 ## Stack
 
@@ -709,9 +712,18 @@ Claude adapter mapping (verified against Claude Code 2.1.224 hook payloads):
 |---|---|
 | `SessionStart` | `session_started` (with source/model if present) + injected layered context within `MEMSYNC_HOOK_CONTEXT_TOKEN_BUDGET` |
 | `PostToolUse` for `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_modified` with file path and tool name (no file content) |
-| `PostToolUseFailure` for `Bash` (non-interrupt) | `error_encountered` with bounded, redacted error text and tool name |
+| `PostToolUseFailure` for `Bash` (non-interrupt) | `error_encountered` with tool name and a short redacted excerpt (first and last lines) of the error |
 | `Stop` | `task_completed` with bounded, redacted summary (not extracted as a memory) |
 | `SessionEnd` | `session_ended` with reason |
+
+### Hook time limits and extraction
+
+Both agents' hooks work to a deadline below the installed timeout (at most 8 s;
+1.6 s for Codex `SessionEnd`, which Codex caps at 3 s). Events and their
+extraction jobs are committed first, then deterministic extraction uses the
+time left: a few jobs after most hooks, the whole backlog at `Stop` and
+`SessionEnd`. Unfinished jobs are picked up later. LLM extraction is never run
+by a hook, and a context or extraction failure does not fail the hook.
 
 After connecting, restart Claude Code and verify with `claude mcp get memsync`
 or `/mcp`.

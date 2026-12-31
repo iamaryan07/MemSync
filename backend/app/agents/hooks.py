@@ -5,6 +5,11 @@ one JSON payload from stdin, translates it with an adapter, resolves the
 project from the working directory, records useful events and optionally emits
 bounded project context for injection. Hook failures are non-blocking for the
 agent: the command reports a readable, secret-free error on stderr and exits 1.
+
+Every hook runs against a deadline derived from the timeout MemSync installs for
+it. Events and their durable extraction jobs are committed first; deterministic
+extraction then uses only the time that is left. ``Stop`` and ``SessionEnd``
+drain the backlog. LLM extraction jobs are never processed here.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.base import AgentAdapter
+from app.agents.hook_timeouts import CLAUDE_HOOK_TIMEOUTS, CODEX_HOOK_TIMEOUTS
 from app.core.config import get_settings
 from app.core.exceptions import (
     DATABASE_EXCEPTIONS,
@@ -41,6 +47,7 @@ from app.services import (
     agent_service,
     context_service,
     event_service,
+    extraction_service,
     project_service,
     session_service,
 )
@@ -53,6 +60,17 @@ HOOK_CONTEXT_EVENT_LIMIT = 5
 HOOK_CONTEXT_MAX_CHARS = 6000
 HOOK_OPERATION_TIMEOUT_SECONDS = 8.0
 HOOK_DB_POOL_SIZE = 1
+#: Codex truncates hook output above roughly this many tokens.
+HOOK_CONTEXT_TOKEN_CEILING = 2500
+#: Part of the agent's timeout taken by process start-up and shutdown.
+HOOK_STARTUP_MARGIN_SECONDS = 1.4
+#: Kept free after extraction to close the database and write the output.
+HOOK_SHUTDOWN_RESERVE_SECONDS = 0.4
+#: Hooks marking the end of a turn or session, where the backlog is drained.
+HOOK_DRAIN_EVENTS = frozenset({"Stop", "SessionEnd"})
+HOOK_DRAIN_JOB_LIMIT = 100
+
+_HOOK_TIMEOUTS = {"claude": CLAUDE_HOOK_TIMEOUTS, "codex": CODEX_HOOK_TIMEOUTS}
 
 _URL_CREDENTIALS = re.compile(r"(://)[^@\s/]+@")
 _HOOK_DB_EXCEPTIONS: tuple[type[BaseException], ...] = (
@@ -107,7 +125,15 @@ def format_hook_error(exc: BaseException) -> str:
     return f"{base.__class__.__name__}: {raw}"
 
 
-def resolve_project_root(cwd: str | None) -> Path:
+def hook_time_budget(agent: str, hook_name: str | None) -> float:
+    """Seconds one hook may spend working before the agent would kill it."""
+    installed = _HOOK_TIMEOUTS.get(agent, {}).get(hook_name or "")
+    if installed is None:
+        return HOOK_OPERATION_TIMEOUT_SECONDS
+    return min(HOOK_OPERATION_TIMEOUT_SECONDS, installed - HOOK_STARTUP_MARGIN_SECONDS)
+
+
+def resolve_project_root(cwd: str | None, *, timeout: float = 5.0) -> Path:
     """Resolve a hook working directory to its Git repository root."""
     candidate = Path(cwd).expanduser() if cwd and cwd.strip() else Path.cwd()
     try:
@@ -124,7 +150,7 @@ def resolve_project_root(cwd: str | None) -> Path:
             ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -193,23 +219,98 @@ async def _get_or_create_session(
         return existing.id
 
 
+async def _context_output(
+    session: AsyncSession, project_id: uuid.UUID, hook_name: str
+) -> dict[str, Any] | None:
+    """Build the injection output; a failure never stops event capture."""
+    try:
+        settings = get_settings()
+        context = await context_service.assemble_context(
+            session,
+            project_id,
+            token_budget=min(
+                settings.hook_context_token_budget, HOOK_CONTEXT_TOKEN_CEILING
+            ),
+            max_chars=HOOK_CONTEXT_MAX_CHARS,
+            layer_limit=HOOK_CONTEXT_MEMORY_LIMIT,
+            event_limit=HOOK_CONTEXT_EVENT_LIMIT,
+            settings=settings,
+        )
+    except Exception as exc:
+        logger.warning("Hook context unavailable: %s", format_hook_error(exc))
+        await session.rollback()
+        return None
+    if not context.text:  # a tiny budget injects nothing
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": hook_name,
+            "additionalContext": context.text,
+        }
+    }
+
+
+async def _extract_within(
+    session: AsyncSession, project_id: uuid.UUID, hook_name: str, deadline: float
+) -> None:
+    """Process durable deterministic jobs in the time left before ``deadline``.
+
+    Running out of time or failing leaves the jobs durable for a later hook or
+    worker; it never fails the hook.
+    """
+    remaining = (
+        deadline - asyncio.get_running_loop().time() - HOOK_SHUTDOWN_RESERVE_SECONDS
+    )
+    if remaining <= 0:
+        return
+    limit = (
+        HOOK_DRAIN_JOB_LIMIT
+        if hook_name in HOOK_DRAIN_EVENTS
+        else extraction_service.DEFAULT_PENDING_JOB_LIMIT
+    )
+    try:
+        await asyncio.wait_for(
+            extraction_service.run_inline_extraction(
+                session,
+                project_id=project_id,
+                limit=limit,
+                # Stop claiming early so the job in progress can finish.
+                time_budget_seconds=remaining * 0.7,
+            ),
+            timeout=remaining,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Hook extraction deferred (%s); jobs remain queued.",
+            exc.__class__.__name__,
+        )
+
+
 async def process_hook(
     adapter: AgentAdapter,
     payload: Mapping[str, Any],
     session: AsyncSession,
     *,
     now: datetime | None = None,
+    deadline: float | None = None,
 ) -> HookOutcome:
     """Translate and persist one hook payload using ``session``.
 
     Translating and persisting are separated so tests and future adapters can
-    reuse the same service-backed runner.
+    reuse the same service-backed runner. ``deadline`` is an event-loop time;
+    it defaults to the budget of this agent's hook.
     """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     result = adapter.translate_hook(payload, now=now)
     if result is None:
         return HookOutcome(ignored=True)
 
-    root = resolve_project_root(result.cwd)
+    if deadline is None:
+        deadline = started + hook_time_budget(adapter.agent, result.hook_name)
+    root = resolve_project_root(
+        result.cwd, timeout=max(0.5, (deadline - loop.time()) / 2)
+    )
     root_path = str(root)
     project_id, project_name = await _get_or_create_project(session, root_path)
     timestamp = now or datetime.now(timezone.utc)
@@ -226,23 +327,7 @@ async def process_hook(
 
     output: dict[str, Any] | None = None
     if result.include_context:
-        settings = get_settings()
-        context = await context_service.assemble_context(
-            session,
-            project_id,
-            token_budget=settings.hook_context_token_budget,
-            max_chars=HOOK_CONTEXT_MAX_CHARS,
-            layer_limit=HOOK_CONTEXT_MEMORY_LIMIT,
-            event_limit=HOOK_CONTEXT_EVENT_LIMIT,
-            settings=settings,
-        )
-        if context.text:  # a tiny budget injects nothing
-            output = {
-                "hookSpecificOutput": {
-                    "hookEventName": result.hook_name,
-                    "additionalContext": context.text,
-                }
-            }
+        output = await _context_output(session, project_id, result.hook_name)
 
     event_ids: list[str] = []
     created_ids: list[str] = []
@@ -258,10 +343,14 @@ async def process_hook(
                 payload=draft.payload,
                 timestamp=draft.timestamp,
             ),
+            process_inline=False,
         )
         event_ids.append(event.event_id)
         if created:
             created_ids.append(event.event_id)
+
+    if created_ids or result.hook_name in HOOK_DRAIN_EVENTS:
+        await _extract_within(session, project_id, result.hook_name, deadline)
 
     return HookOutcome(
         hook_name=result.hook_name,
@@ -278,19 +367,27 @@ def run_hook(
     adapter: AgentAdapter,
     payload: Mapping[str, Any],
     *,
-    timeout: float = HOOK_OPERATION_TIMEOUT_SECONDS,
+    timeout: float | None = None,
 ) -> HookOutcome:
     """Run :func:`process_hook` in an isolated engine/session for a hook process."""
     database_url = get_settings().resolved_database_url
+    if timeout is None:
+        hook_name = payload.get("hook_event_name")
+        timeout = hook_time_budget(
+            adapter.agent, hook_name.strip() if isinstance(hook_name, str) else None
+        )
 
     async def _runner() -> HookOutcome:
         engine = create_database_engine(
             database_url, pool_size=HOOK_DB_POOL_SIZE, max_overflow=0
         )
         factory = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        deadline = asyncio.get_running_loop().time() + timeout
         try:
             async with factory() as session:
-                return await process_hook(adapter, payload, session)
+                return await process_hook(
+                    adapter, payload, session, deadline=deadline
+                )
         finally:
             await engine.dispose()
 
@@ -317,9 +414,13 @@ __all__ = [
     "HOOK_CONTEXT_EVENT_LIMIT",
     "HOOK_CONTEXT_MAX_CHARS",
     "HOOK_CONTEXT_MEMORY_LIMIT",
+    "HOOK_CONTEXT_TOKEN_CEILING",
+    "HOOK_DRAIN_EVENTS",
+    "HOOK_DRAIN_JOB_LIMIT",
     "HookExecutionError",
     "HookOutcome",
     "format_hook_error",
+    "hook_time_budget",
     "process_hook",
     "resolve_project_root",
     "run_hook",

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -1004,6 +1005,7 @@ async def process_pending_jobs(
     limit: int = DEFAULT_PENDING_JOB_LIMIT,
     now: datetime | None = None,
     settings: Settings | None = None,
+    time_budget_seconds: float | None = None,
 ) -> PendingJobsResult:
     """Claim and process pending ``extract_events`` jobs for one worker pass.
 
@@ -1011,6 +1013,9 @@ async def process_pending_jobs(
     job's completion, so a memory exists exactly when its job is completed.
     Failures roll back to the savepoint and go through the durable retry
     policy (invalid/unrecoverable payloads fail without retry).
+
+    ``time_budget_seconds`` stops the pass from claiming further jobs once it
+    is used up; the remaining jobs stay pending.
     """
     if (
         isinstance(limit, bool)
@@ -1023,8 +1028,15 @@ async def process_pending_jobs(
     completed: list[uuid.UUID] = []
     failed: list[uuid.UUID] = []
     created: list[uuid.UUID] = []
+    stop_at = (
+        None
+        if time_budget_seconds is None
+        else time.monotonic() + time_budget_seconds
+    )
 
     for _ in range(limit):
+        if stop_at is not None and time.monotonic() >= stop_at:
+            break
         job = await processing_job_service.claim_next_job(
             session,
             worker_id,
@@ -1097,6 +1109,8 @@ async def run_inline_extraction(
     project_id: uuid.UUID,
     now: datetime | None = None,
     settings: Settings | None = None,
+    limit: int = DEFAULT_PENDING_JOB_LIMIT,
+    time_budget_seconds: float | None = None,
 ) -> PendingJobsResult | None:
     """Failure-isolated lightweight deterministic processing after commit.
 
@@ -1110,9 +1124,10 @@ async def run_inline_extraction(
             session,
             INLINE_WORKER_ID,
             project_id=project_id,
-            limit=DEFAULT_PENDING_JOB_LIMIT,
+            limit=limit,
             now=now,
             settings=settings,
+            time_budget_seconds=time_budget_seconds,
         )
     except Exception as exc:
         logger.warning(

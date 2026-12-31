@@ -38,7 +38,9 @@ def _event_query():
     return select(Event).options(joinedload(Event.agent))
 
 
-async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event, bool]:
+async def record_event(
+    session: AsyncSession, data: EventCreate, *, process_inline: bool = True
+) -> tuple[Event, bool]:
     """Validate, normalize, redact and persist a universal event.
 
     Returns ``(event, created)`` where ``created`` is False when an event with
@@ -49,7 +51,9 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
     and an ``extract_events`` processing job is enqueued transactionally with
     the event; after commit, at most one pending extraction job is processed
     inline through a failure-isolated path. Grouping, enqueueing and
-    extraction failures never fail the event-recording operation.
+    extraction failures never fail the event-recording operation. Callers with
+    their own deadline (agent hooks) pass ``process_inline=False`` and drain
+    the durable jobs themselves.
 
     Raises:
     - NotFoundError: unknown project, agent or session.
@@ -185,15 +189,16 @@ async def record_event(session: AsyncSession, data: EventCreate) -> tuple[Event,
     # Lightweight deterministic processing after commit, through a strictly
     # failure-isolated path: any extraction/job failure is swallowed here and
     # the durable job guarantees later retries.
-    try:
-        await extraction_service.run_inline_extraction(
-            session, project_id=project_id
-        )
-    except Exception:  # pragma: no cover - run_inline_extraction isolates itself
-        logger.warning(
-            "Inline extraction trigger failed for event %s (job remains durable).",
-            data.event_id,
-        )
+    if process_inline:
+        try:
+            await extraction_service.run_inline_extraction(
+                session, project_id=project_id
+            )
+        except Exception:  # pragma: no cover - run_inline_extraction isolates itself
+            logger.warning(
+                "Inline extraction trigger failed for event %s (job remains durable).",
+                data.event_id,
+            )
 
     stored = await get_event(session, inserted_id)
     logger.info(
