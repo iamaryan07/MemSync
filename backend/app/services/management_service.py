@@ -50,6 +50,7 @@ from app.schemas.memory import (
 )
 from app.schemas.processing_job import ProcessingJobStatus
 from app.services import (
+    embedding_service,
     conflict_service,
     consolidation_service,
     extraction_service,
@@ -224,6 +225,9 @@ async def process_pending(
         await worker(session, worker_id, project_id=project_id, limit=limit)
         for worker in workers
     ]
+    await embedding_service.embed_memories_best_effort(
+        session, [i for item in passes for i in item.created_memory_ids]
+    )
     return ProcessingResult(
         project_id=project_id,
         claimed_count=sum(item.claimed_count for item in passes),

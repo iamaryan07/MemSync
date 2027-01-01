@@ -51,10 +51,15 @@ events -> grouping -> extraction -> validation -> deduplication -> memory
   durable extraction job are written in the same transaction as the event, so a
   processing failure never loses or rejects it.
 - **Extraction.** Decisions become semantic memories, resolved errors episodic
-  bug fixes and completed tasks working memories (hook turn summaries are not
-  extracted). Extracted memories are `candidate`s until reviewed, unless the
-  evidence-based auto-activation policy is enabled. `save_memory` is `active`
-  at once.
+  bug fixes and completed tasks working memories. A hook turn summary is not
+  extracted as a whole: only `Decision:` / `Fixed:` lines and a few sentences
+  that start like "I decided to ..." or "Fixed the ... bug" are taken from the
+  reply, and these are never auto-activated. Other free-form prose is captured
+  only by optional LLM extraction. Extracted memories are `candidate`s until
+  reviewed (`memsync memory approve` / `reject`), unless the evidence-based
+  auto-activation policy is enabled. `save_memory` is `active` at once, and
+  counts as user-confirmed only when `user_confirmed` is set, or when it is
+  omitted and no agent is named (the MCP tool defaults to `false`).
 - **Retrieval.** Structured filters and PostgreSQL full-text search, plus
   pgvector similarity when an embedding provider is configured. Rankings are
   cached per project memory revision.
@@ -181,10 +186,14 @@ data).
 | `memsync instructions install AGENT` / `show AGENT` / `status` | Install, print or inspect the agent instructions (`claude`, `codex`, `opencode`). |
 | `memsync status` | Show local config, database/schema, project counts, current-directory project, and Claude/Codex integration summaries. |
 | `memsync jobs process` | Process queued extraction jobs, including optional LLM extraction (`--limit`, default 20; `--project` to restrict). |
+| `memsync worker` | Repeatedly extract (including LLM), embed and expire (`--interval`, default 60 s; `--once`; `--project`). |
+| `memsync memory approve ID...` / `reject ID...` | Activate reviewed candidates, or expire unwanted ones. |
+| `memsync memory embed` | Embed memories that lack a vector for the configured provider (`--limit`). |
+| `memsync conflicts analyze ID` | Advisory LLM opinion on a conflict; changes nothing. |
 | `memsync jobs status` | Job totals and recent jobs of a project (`--status`, `--limit`). |
 | `memsync memory stats` / `list` / `show ID` | Totals; all memories filtered by `--status`, `--category`, `--type`; one memory with provenance and history. |
 | `memsync memory delete ID` / `deleted` / `expire` / `purge [ID]` | Soft delete, retention status, expiration policy (`--dry-run`) and irreversible purge of eligible deletions. |
-| `memsync conflicts list` / `show ID` / `detect` / `resolve ID ACTION` | Inspect disputed memories and resolve conflicts (`supersede_older`, `supersede_newer`, `keep_both`, `dismiss`). |
+| `memsync conflicts list` / `show ID` / `detect [--llm]` / `resolve ID ACTION` | Inspect disputed memories and resolve conflicts (`supersede_older`, `supersede_newer`, `keep_both`, `dismiss`). |
 | `memsync consolidate candidates` / `merge ID ID...` / `run` | Inspect and merge compatible memories; originals are preserved. |
 | `memsync context show` | Print the assembled context (`--query`, `--token-budget`, `--max-chars`, `--sources`). |
 | `memsync doctor` | Run diagnostics for config, environment file, database connection/schema, MCP stdio handshake + required tools, agent MCP configs and agent hook commands. |
@@ -442,7 +451,7 @@ stdio and is intentionally separate from the FastAPI HTTP server.
 |---|---|---|
 | `get_project_context` | `project_id` (required); optional `memory_limit` 1–200 (default 50), `event_limit` 0–100 (default 10), `memory_type` | `{project, memories, recent_events, counts}` scoped to one project |
 | `search_memory` | `project_id`, `query` (required); optional `memory_type`, `limit` 1–100 (default 20) | `{project_id, query, count, memories}` — every whitespace-separated query term must match the title or content (literally or as a word stem), plus semantically similar memories when embeddings are configured; ordered by relevance |
-| `save_memory` | `project_id`, `title`, `content` (required); optional `memory_type` (default `note`), `source_agent`, `source_event_id` | Full memory object with provenance; secrets redacted |
+| `save_memory` | `project_id`, `title`, `content` (required); optional `memory_type` (default `note`), `source_agent`, `source_event_id`, `user_confirmed` (default `false`) | Full memory object with provenance; secrets redacted |
 | `record_event` | `project_id`, `agent`, `event_type` (required); optional `payload`, `event_id`, `session_id`, `timestamp` | `{event, created}`; duplicate `event_id` in the same project returns the original event with `created: false` |
 | `get_recent_activity` | `project_id` (required); optional `limit` 1–500 (default 20), `event_type`, `agent`, `session_id` | `{project_id, count, events}` newest first |
 
@@ -459,6 +468,8 @@ project's data:
 | `get_processing_status` | Extraction job counts and recent jobs |
 | `process_pending_extraction` | One bounded worker pass; LLM jobs only with `include_llm` |
 | `detect_conflicts`, `list_conflicts`, `get_conflict`, `resolve_conflict` | Conflict detection, inspection and resolution |
+| `detect_conflicts_with_llm`, `analyze_conflict` | Optional LLM assistance: records disputed pairs or gives an advisory opinion; never resolves |
+| `embed_pending_memories` | Embed memories lacking a vector for the configured provider |
 | `find_consolidation_candidates`, `consolidate_memories` | Non-destructive consolidation |
 | `get_retention_status` | Deleted-memory identifiers and purge dates, never content |
 
@@ -612,7 +623,9 @@ Both agents' hooks work to a deadline below the installed timeout (at most 8 s;
 1.6 s for Codex `SessionEnd`, which Codex caps at 3 s). Events and their
 extraction jobs are committed first, then deterministic extraction uses the
 time left: a few jobs after most hooks, the whole backlog at `Stop` and
-`SessionEnd`. Unfinished jobs are picked up later. LLM extraction is never run
+`SessionEnd`. Unfinished jobs are picked up later. `Stop` and `SessionEnd` also
+embed what they extracted when a provider is configured, and `SessionStart`
+expires overdue memories before injecting context. LLM extraction is never run
 by a hook, and a context or extraction failure does not fail the hook.
 
 After connecting, restart Claude Code and verify with `claude mcp get memsync`
@@ -815,6 +828,8 @@ Milestone 13 adds, under `/projects/{project_id}`:
 - `GET /processing`, `POST /processing/run`
 - `POST /conflicts/detect`, `GET /conflicts`, `GET /conflicts/{conflict_id}`,
   `POST /conflicts/{conflict_id}/resolve`
+- `POST /conflicts/detect-llm`, `POST /conflicts/{conflict_id}/analyze`,
+  `POST /embeddings/backfill`
 - `GET /consolidation/candidates`, `POST /consolidation`,
   `POST /consolidation/run`
 - `GET /retention`
@@ -885,20 +900,25 @@ uv run pytest backend/tests/test_acceptance.py -q
 
 ## Known limitations
 
-- There is no background worker or scheduler. Deterministic extraction runs
-  after recorded events and at `Stop`/`SessionEnd`; LLM jobs, expiration, purge,
-  conflict detection sweeps and consolidation run only when invoked.
+- Nothing starts the worker for you: run `memsync worker` (or schedule
+  `memsync worker --once`). Without it, LLM jobs never run on their own and
+  expiration happens only at session start. Purge and consolidation always run
+  only when invoked.
 - Event groups and extraction runs/outcomes can only be inspected in PostgreSQL.
-- Embeddings are generated only with a configured provider, on create/update;
-  `embedding_service.embed_pending_memories` has no command yet.
+- Memories saved before an embedding provider was configured are embedded by
+  `memsync memory embed` or the worker.
 - Keyword matching and contradiction rules are English-oriented. Contradiction
-  rules miss paraphrases; consolidation merges only narrow cases.
+  rules miss most paraphrases (`conflicts detect --llm` can find some);
+  consolidation merges only narrow cases.
 - Deleted memories cannot be restored. Migration rollback drops Phase 2 data.
 - The HTTP API, including admin endpoints, has no authentication; keep it on
   loopback.
-- Hook capture is limited to what agents expose: `task_started`,
-  `decision_recorded`, `error_resolved` and `git_change` are not captured
-  automatically; record them with `record_event`.
+- Hooks see no decision or bug-fix event. Without an LLM, capture depends on the
+  agent writing the marker lines from the instruction template, calling
+  `record_event` / `save_memory`, or using one of the few recognised phrasings.
+  Re-run `memsync instructions install` (or `connect opencode`) to update
+  instructions installed earlier. `task_started` and `git_change` are not
+  captured automatically.
 - Codex errors are not captured (no suitable hook) and file edits are seen only
   through `apply_patch`. Codex hooks need trust in `/hooks`.
 - OpenCode has no MemSync hooks. Instructions are guidance; an agent may not

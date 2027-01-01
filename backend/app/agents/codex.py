@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.agents.base import AgentAdapter, AgentHookResult, EventDraft
+from app.agents.statements import extract_statements
 from app.core.exceptions import InvalidDataError
 from app.schemas.event import STOP_HOOK_ORIGIN, EventType
 
@@ -92,6 +93,22 @@ def extract_patch_files(patch: str) -> list[str]:
         if len(paths) >= MAX_PATCH_FILES:
             break
     return paths
+
+
+def _statement_events(
+    session_id: str, reply: Any, timestamp: datetime
+) -> tuple[EventDraft, ...]:
+    if not isinstance(reply, str):
+        return ()
+    return tuple(
+        EventDraft(
+            event_id=_scoped_event_id(session_id, "statement", digest),
+            event_type=event_type,
+            payload=payload,
+            timestamp=timestamp,
+        )
+        for event_type, payload, digest in extract_statements(reply)
+    )
 
 
 class CodexAdapter(AgentAdapter):
@@ -245,7 +262,7 @@ class CodexAdapter(AgentAdapter):
             hook_name="Stop",
             session_external_id=session_id,
             cwd=cwd,
-            events=(event,),
+            events=(event, *_statement_events(session_id, summary_raw, timestamp)),
         )
 
     def _session_end(

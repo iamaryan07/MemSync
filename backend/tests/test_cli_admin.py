@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
@@ -439,3 +439,39 @@ def test_schema_from_another_version_is_explained(db) -> None:
         db(lambda session: _set(session, head))
     assert result.exit_code == 1
     assert "different MemSync version" in result.output
+
+
+def test_approve_reject_and_worker(db, make_project) -> None:
+    project = make_project()
+
+    async def _record(session: AsyncSession) -> None:
+        for text_ in ("Queue jobs in PostgreSQL", "Serve the API on loopback"):
+            await event_service.record_event(
+                session,
+                EventCreate(
+                    event_id=f"cli-{uuid.uuid4().hex}",
+                    project_id=project,
+                    agent="claude",
+                    event_type=EventType.DECISION_RECORDED,
+                    payload={"decision": text_},
+                    timestamp=datetime.now(timezone.utc),
+                ),
+                process_inline=False,
+            )
+
+    db(_record)
+    assert "extracted=2" in _ok("worker", "--once", "--project", project)
+
+    async def _ids(session: AsyncSession) -> list[uuid.UUID]:
+        rows = await session.execute(
+            select(Memory.id).where(Memory.project_id == project)
+        )
+        return list(rows.scalars())
+
+    first, second = db(_ids)
+    # One unknown ID changes nothing.
+    _error("memory", "approve", first, uuid.uuid4(), "--project", project)
+    assert "candidate" in _ok("memory", "show", first, "--project", project)
+    assert "active" in _ok("memory", "approve", first, "--project", project)
+    assert "expired" in _ok("memory", "reject", second, "--project", project)
+    assert "No embedding provider" in _error("memory", "embed", "--project", project)

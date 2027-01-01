@@ -6,6 +6,7 @@ module only parses options and formats results.
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Optional
 
@@ -16,15 +17,19 @@ from app.core.exceptions import InvalidDataError
 from app.schemas.conflict import ConflictResolutionAction, ConflictStatus
 from app.schemas.memory import MemoryCategory, MemoryRead, MemoryStatus, MemoryType
 from app.schemas.processing_job import ProcessingJobStatus
+from app.providers import embedding
 from app.services import (
+    conflict_llm_service,
     conflict_service,
     consolidation_service,
     context_service,
+    embedding_service,
     extraction_service,
     lifecycle_service,
     management_service,
     memory_service,
     project_service,
+    worker_service,
 )
 from memsync_cli.common import clean, load_settings, one_line, run, run_in_project
 
@@ -45,6 +50,7 @@ context_app = _group("context", "Inspect the context assembled for agents.")
 def register_admin_commands(app: typer.Typer) -> None:
     for group in (memory_app, jobs_app, conflicts_app, consolidate_app, context_app):
         app.add_typer(group)
+    app.command("worker")(worker_command)
 
 
 def _project_option() -> Optional[uuid.UUID]:
@@ -171,6 +177,74 @@ def memory_show(
     typer.echo(f"Conflicts ({len(detail.conflicts)}):")
     for conflict in detail.conflicts:
         typer.echo(f"  {conflict.id}  {conflict.status.value}")
+
+
+def _transition(
+    memory_ids: list[uuid.UUID], project: Optional[uuid.UUID], to: MemoryStatus
+) -> None:
+    async def _apply(session: AsyncSession, project_id: uuid.UUID):
+        # Check every ID first, so a typo changes nothing.
+        for memory_id in memory_ids:
+            memory = await management_service.require_project_memory(
+                session, project_id, memory_id
+            )
+            lifecycle_service.validate_transition(memory.status, to)
+        return [
+            await management_service.transition_project_memory(
+                session, project_id, memory_id, to, actor=_ACTOR
+            )
+            for memory_id in memory_ids
+        ]
+
+    for result in run_in_project(project, _apply):
+        typer.echo(_memory_line(result.memory))
+
+
+@memory_app.command("approve")
+def memory_approve(
+    memory_ids: list[uuid.UUID],
+    project: Optional[uuid.UUID] = _project_option(),
+) -> None:
+    """Activate reviewed candidates (list them with `list --status candidate`)."""
+    _transition(memory_ids, project, MemoryStatus.ACTIVE)
+
+
+@memory_app.command("reject")
+def memory_reject(
+    memory_ids: list[uuid.UUID],
+    project: Optional[uuid.UUID] = _project_option(),
+) -> None:
+    """Expire unwanted candidates; they are retained, not retrieved."""
+    _transition(memory_ids, project, MemoryStatus.EXPIRED)
+
+
+@memory_app.command("embed")
+def memory_embed(
+    project: Optional[uuid.UUID] = _project_option(),
+    limit: int = typer.Option(
+        100, "--limit", min=1, max=embedding_service.MAX_BACKFILL_LIMIT
+    ),
+) -> None:
+    """Embed memories that lack a vector for the configured provider."""
+
+    async def _embed(session: AsyncSession, project_id: uuid.UUID):
+        if embedding.build_embedding_provider(load_settings()) is None:
+            raise InvalidDataError(
+                "No embedding provider is configured "
+                "(MEMSYNC_EMBEDDING_PROVIDER)."
+            )
+        return await embedding_service.embed_pending_memories(
+            session, project_id, limit=limit
+        )
+
+    result = run_in_project(project, _embed)
+    typer.echo(
+        f"Embedded {result.embedded}, skipped {result.skipped}, "
+        f"failed {result.failed}."
+    )
+    if result.error:
+        typer.echo(f"Error: {one_line(result.error, 300)}", err=True)
+        raise typer.Exit(code=1)
 
 
 @memory_app.command("delete")
@@ -339,6 +413,10 @@ def jobs_process(
             llm = await extraction_service.process_pending_llm_jobs(
                 session, "cli-worker", project_id=project, limit=limit, settings=settings
             )
+        created = list(deterministic.created_memory_ids)
+        if llm is not None:
+            created += llm.created_memory_ids
+        await embedding_service.embed_memories_best_effort(session, created)
         return deterministic, llm
 
     deterministic, llm = run(_process)
@@ -429,6 +507,9 @@ def conflicts_detect(
     auto_resolve: bool = typer.Option(
         True, "--auto-resolve/--no-auto-resolve", help="Resolve verified changes."
     ),
+    llm: bool = typer.Option(
+        False, "--llm", help="Also ask the LLM about reworded contradictions."
+    ),
 ) -> None:
     """Detect contradicting memories."""
 
@@ -444,6 +525,43 @@ def conflicts_detect(
     )
     for conflict in result.conflicts:
         typer.echo(f"  {conflict.id}  {conflict.status.value}")
+    if not llm:
+        return
+
+    async def _detect_llm(session: AsyncSession, project_id: uuid.UUID):
+        return await conflict_llm_service.detect_conflicts_with_llm(
+            session, project_id
+        )
+
+    found = run_in_project(project, _detect_llm)
+    typer.echo(
+        f"LLM: {found.checked_pairs} pairs checked, "
+        f"{len(found.conflicts)} conflicts recorded, {len(found.errors)} errors."
+    )
+    for conflict in found.conflicts:
+        typer.echo(f"  {conflict.id}  {one_line(conflict.reason or '')}")
+
+
+@conflicts_app.command("analyze")
+def conflicts_analyze(
+    conflict_id: uuid.UUID,
+    project: Optional[uuid.UUID] = _project_option(),
+) -> None:
+    """Get the LLM's advisory opinion on a conflict (changes nothing)."""
+
+    async def _analyze(session: AsyncSession, project_id: uuid.UUID):
+        return await conflict_llm_service.analyze_conflict_with_llm(
+            session, conflict_id, project_id=project_id
+        )
+
+    result = run_in_project(project, _analyze)
+    if result.proposal is None:
+        typer.echo(f"No usable analysis: {one_line(result.validation_error, 300)}")
+        raise typer.Exit(code=1)
+    proposal = result.proposal
+    typer.echo(f"Recommendation: {proposal.recommendation.value}")
+    typer.echo(f"Confidence: {proposal.confidence:.2f} (advisory)")
+    typer.echo(f"Reason: {one_line(proposal.reason, 500)}")
 
 
 @conflicts_app.command("resolve")
@@ -481,6 +599,55 @@ def conflicts_resolve(
     typer.echo(f"Conflict {result.conflict.id}: {result.conflict.status.value}")
     typer.echo(f"  Older: {_memory_line(result.older_memory)}")
     typer.echo(f"  Newer: {_memory_line(result.newer_memory)}")
+
+
+# --- worker ---------------------------------------------------------------
+
+
+def worker_command(
+    project: Optional[uuid.UUID] = typer.Option(
+        None, "--project", "-p", help="Only this project (default: all projects)."
+    ),
+    interval: int = typer.Option(
+        60, "--interval", min=1, help="Seconds between cycles."
+    ),
+    once: bool = typer.Option(False, "--once", help="Run one cycle and exit."),
+) -> None:
+    """Run extraction (including LLM), embedding and expiration repeatedly."""
+
+    async def _cycle(session: AsyncSession):
+        if project is not None:
+            await project_service.get_project(session, project)
+        return await worker_service.run_cycle(
+            session,
+            project_id=project,
+            worker_id=f"worker-{uuid.uuid4().hex[:12]}",
+            settings=load_settings(),
+        )
+
+    try:
+        while True:
+            try:
+                cycle = run(_cycle)
+            except typer.Exit:
+                # `run` already reported it; a long-running worker retries.
+                if once:
+                    raise
+            else:
+                typer.echo(
+                    f"extracted={cycle.extracted} llm={cycle.llm_extracted} "
+                    f"embedded={cycle.embedded} expired={cycle.expired} "
+                    f"errors={len(cycle.errors)}"
+                )
+                for error in cycle.errors:
+                    typer.echo(f"  {one_line(error, 300)}", err=True)
+                if once:
+                    if cycle.errors:
+                        raise typer.Exit(code=1)
+                    return
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        typer.echo("Worker stopped.")
 
 
 # --- consolidation --------------------------------------------------------

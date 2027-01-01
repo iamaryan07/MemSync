@@ -22,6 +22,10 @@ from app.schemas.conflict import (
 )
 from app.schemas.consolidation import ConsolidationResult, ProjectConsolidationResponse
 from app.schemas.context import AssembledContext
+from app.schemas.llm_conflict import (
+    ConflictLLMAnalysisResponse,
+    ConflictLLMDetectionResponse,
+)
 from app.schemas.management import (
     MAX_JOB_PAGE,
     ConsolidateRequest,
@@ -36,12 +40,15 @@ from app.schemas.management import (
 from app.schemas.memory import MemoryCategory, MemoryStatus, MemoryType
 from app.schemas.processing_job import ProcessingJobStatus
 from app.services import (
+    conflict_llm_service,
     conflict_service,
     consolidation_service,
     context_service,
+    embedding_service,
     management_service,
     retrieval_service,
 )
+from app.services.embedding_service import EmbeddingBackfillResult
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["management"])
 
@@ -145,6 +152,39 @@ async def detect_conflicts(
         project_id,
         memory_id=request.memory_id,
         auto_resolve=request.auto_resolve,
+    )
+
+
+@router.post("/conflicts/detect-llm", response_model=ConflictLLMDetectionResponse)
+async def detect_conflicts_with_llm(
+    project_id: uuid.UUID, db: AsyncSession = Depends(get_db_session)
+) -> ConflictLLMDetectionResponse:
+    return await conflict_llm_service.detect_conflicts_with_llm(db, project_id)
+
+
+@router.post(
+    "/conflicts/{conflict_id}/analyze", response_model=ConflictLLMAnalysisResponse
+)
+async def analyze_conflict(
+    project_id: uuid.UUID,
+    conflict_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db_session),
+) -> ConflictLLMAnalysisResponse:
+    return await conflict_llm_service.analyze_conflict_with_llm(
+        db, conflict_id, project_id=project_id
+    )
+
+
+@router.post("/embeddings/backfill", response_model=EmbeddingBackfillResult)
+async def backfill_embeddings(
+    project_id: uuid.UUID,
+    limit: int = Query(
+        default=100, ge=1, le=embedding_service.MAX_BACKFILL_LIMIT
+    ),
+    db: AsyncSession = Depends(get_db_session),
+) -> EmbeddingBackfillResult:
+    return await embedding_service.embed_pending_memories(
+        db, project_id, limit=limit
     )
 
 

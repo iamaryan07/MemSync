@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -100,6 +101,13 @@ MAX_PENDING_JOB_LIMIT = 100
 DEFAULT_PENDING_JOB_LIMIT = 3
 MAX_PROMPT_MEMORIES = 100
 MIN_PARTIAL_QUOTE_LENGTH = 8
+RESTATEMENT_WINDOW = timedelta(minutes=15)
+#: "Recorded/Saved ... decision": a report about memory, not about the project.
+_SAVE_REPORT = re.compile(
+    r"\s*(?:recorded|saved|stored|logged)\b(?:\W+[\w-]+){0,6}?"
+    r"\W+(?:decision|memory|convention)\b",
+    re.IGNORECASE,
+)
 
 #: Deterministic activity bucket for each known event type.
 ACTIVITY_BY_EVENT_TYPE: dict[str, str] = {
@@ -377,6 +385,8 @@ def _derive_candidates(
         payload = event.payload if isinstance(event.payload, Mapping) else {}
         event_type = event.event_type
 
+        inferred_from_reply = payload.get("origin") == STOP_HOOK_ORIGIN
+
         if event_type == EventType.DECISION_RECORDED.value:
             text = _text_from_payload(payload, ("decision", "summary"))
             if not text:
@@ -389,7 +399,7 @@ def _derive_candidates(
                     content=text,
                     memory_type="decision",
                     category=MemoryCategory.SEMANTIC.value,
-                    confidence=0.9,
+                    confidence=0.6 if inferred_from_reply else 0.9,
                     importance=0.7,
                     evidence_events=(event,),
                     quote=text,
@@ -399,24 +409,26 @@ def _derive_candidates(
 
         elif event_type == EventType.ERROR_RESOLVED.value:
             error_text = _text_from_payload(payload, ("error", "summary"))
-            if not error_text and open_error is not None:
+            # A statement from the reply is not tied to any particular failure.
+            paired = None if inferred_from_reply else open_error
+            if not error_text and paired is not None:
                 open_payload = (
-                    open_error.payload
-                    if isinstance(open_error.payload, Mapping)
+                    paired.payload
+                    if isinstance(paired.payload, Mapping)
                     else {}
                 )
                 error_text = _text_from_payload(open_payload, ("error", "summary"))
             if not error_text:
                 items.append(_Reject(event, "missing_evidence"))
                 used.add(event.id)
-                if open_error is not None:  # pragma: no cover - defensive pairing
-                    used.add(open_error.id)
+                if paired is not None:  # pragma: no cover - defensive pairing
+                    used.add(paired.id)
                     open_error = None
                 continue
             resolution = _text_from_payload(payload, ("resolution", "detail"))
-            evidence = (open_error, event) if open_error is not None else (event,)
-            if open_error is not None:
-                used.add(open_error.id)
+            evidence = (paired, event) if paired is not None else (event,)
+            if paired is not None:
+                used.add(paired.id)
                 open_error = None
             confidence = 0.85 if len(evidence) > 1 else 0.6
             content = f"Fixed: {error_text}"
@@ -543,6 +555,80 @@ async def _consumed_event_ids(
         for raw in outcome.outcome_metadata.get("evidence_event_ids", ()):
             consumed.add(uuid.UUID(raw))
     return consumed
+
+
+async def _refers_to_stored_memory(
+    session: AsyncSession, project_id: uuid.UUID, events: Sequence[Event]
+) -> bool:
+    """True when an event names a live memory that already holds its knowledge."""
+    ids: list[uuid.UUID] = []
+    for event in events:
+        try:
+            ids.append(uuid.UUID(str((event.payload or {}).get("memory_id"))))
+        except ValueError:
+            continue
+    if not ids:
+        return False
+    found = await session.scalar(
+        select(Memory.id)
+        .where(
+            Memory.id.in_(ids),
+            Memory.project_id == project_id,
+            Memory.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def _refers_to_stored_memory(
+    session: AsyncSession, project_id: uuid.UUID, events: Sequence[Event]
+) -> bool:
+    """True when an event names a live memory that already holds its knowledge."""
+    ids: list[uuid.UUID] = []
+    for event in events:
+        try:
+            ids.append(uuid.UUID(str((event.payload or {}).get("memory_id"))))
+        except ValueError:
+            continue
+    if not ids:
+        return False
+    found = await session.scalar(
+        select(Memory.id)
+        .where(
+            Memory.id.in_(ids),
+            Memory.project_id == project_id,
+            Memory.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def _restates_recent_save(
+    session: AsyncSession, project_id: uuid.UUID, draft: _Draft
+) -> bool:
+    """True when a task summary only reports that its agent just saved something.
+
+    Agents log "Recorded the ... decision" despite being told not to. Only
+    temporary task drafts are dropped this way: the knowledge is already held.
+    """
+    if not _SAVE_REPORT.match(draft.content):
+        return False
+    event = draft.evidence_events[0]
+    saved = await session.scalar(
+        select(Memory.id)
+        .where(
+            Memory.project_id == project_id,
+            Memory.source_agent_id == event.agent_id,
+            Memory.extraction_method == ExtractionMethod.EXPLICIT.value,
+            Memory.deleted_at.is_(None),
+            Memory.created_at >= event.timestamp - RESTATEMENT_WINDOW,
+            Memory.created_at <= event.timestamp + RESTATEMENT_WINDOW,
+        )
+        .limit(1)
+    )
+    return saved is not None
 
 
 def _evidence_ids(events: Sequence[Event]) -> list[str]:
@@ -856,8 +942,18 @@ async def process_group(
         safe_quote = redact_text(item.quote)[:MAX_QUOTE_LENGTH]
         normalized = normalize_content(safe_content)
         already_extracted = any(event.id in consumed for event in item.evidence_events)
-        if already_extracted or await _is_duplicate_content(
-            session, group.project_id, normalized, created_normalized
+        already_stored = await _refers_to_stored_memory(
+            session, group.project_id, item.evidence_events
+        ) or (
+            item.memory_type == "task"
+            and await _restates_recent_save(session, group.project_id, item)
+        )
+        if (
+            already_extracted
+            or already_stored
+            or await _is_duplicate_content(
+                session, group.project_id, normalized, created_normalized
+            )
         ):
             duplicate_count += 1
             outcome_rows.append(
@@ -888,6 +984,9 @@ async def process_group(
             method=method,
             confidence=item.confidence,
             evidence_count=len(item.evidence_events),
+        ) and not any(
+            (event.payload or {}).get("origin") == STOP_HOOK_ORIGIN
+            for event in item.evidence_events
         )
         primary = item.evidence_events[0]
         memory = Memory(
@@ -1719,8 +1818,15 @@ async def process_group_with_llm(
 
         normalized = normalize_content(safe_content)
         already_extracted = all(event.id in consumed for event in evidence_events)
-        if already_extracted or await _is_duplicate_content(
-            session, group.project_id, normalized, created_normalized
+        already_stored = await _refers_to_stored_memory(
+            session, group.project_id, evidence_events
+        )
+        if (
+            already_extracted
+            or already_stored
+            or await _is_duplicate_content(
+                session, group.project_id, normalized, created_normalized
+            )
         ):
             duplicate_count += 1
             outcome_rows.append(

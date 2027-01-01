@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.agents.base import AgentAdapter, AgentHookResult, EventDraft
+from app.agents.statements import extract_statements
 from app.core.exceptions import InvalidDataError
 from app.core.redaction import redact_text
 from app.schemas.event import STOP_HOOK_ORIGIN, EventType
@@ -76,6 +77,22 @@ def _scoped_event_id(*parts: str) -> str:
 
 def _generated_event_id() -> str:
     return f"claude:{uuid.uuid4().hex}"
+
+
+def _statement_events(
+    session_id: str, reply: Any, timestamp: datetime
+) -> tuple[EventDraft, ...]:
+    if not isinstance(reply, str):
+        return ()
+    return tuple(
+        EventDraft(
+            event_id=_scoped_event_id(session_id, "statement", digest),
+            event_type=event_type,
+            payload=payload,
+            timestamp=timestamp,
+        )
+        for event_type, payload, digest in extract_statements(reply)
+    )
 
 
 class ClaudeAdapter(AgentAdapter):
@@ -277,7 +294,7 @@ class ClaudeAdapter(AgentAdapter):
             hook_name="Stop",
             session_external_id=session_id,
             cwd=cwd,
-            events=(event,),
+            events=(event, *_statement_events(session_id, summary_raw, timestamp)),
         )
 
     def _session_end(

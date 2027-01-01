@@ -46,7 +46,9 @@ from app.schemas.session import SessionCreate
 from app.services import (
     agent_service,
     context_service,
+    embedding_service,
     event_service,
+    lifecycle_service,
     extraction_service,
     project_service,
     session_service,
@@ -219,6 +221,17 @@ async def _get_or_create_session(
         return existing.id
 
 
+async def _expire_due(session: AsyncSession, project_id: uuid.UUID) -> None:
+    """Expire stale memories before they are injected; never fail the hook."""
+    try:
+        await lifecycle_service.expire_due_memories(
+            session, project_id=project_id, limit=100
+        )
+    except Exception as exc:
+        logger.warning("Hook expiration skipped: %s", format_hook_error(exc))
+        await session.rollback()
+
+
 async def _context_output(
     session: AsyncSession, project_id: uuid.UUID, hook_name: str
 ) -> dict[str, Any] | None:
@@ -268,15 +281,23 @@ async def _extract_within(
         if hook_name in HOOK_DRAIN_EVENTS
         else extraction_service.DEFAULT_PENDING_JOB_LIMIT
     )
+    async def _work() -> None:
+        result = await extraction_service.run_inline_extraction(
+            session,
+            project_id=project_id,
+            limit=limit,
+            # Stop claiming early so the job in progress can finish.
+            time_budget_seconds=remaining * 0.7,
+        )
+        # Only at the end of a turn or session: a provider call is slow.
+        if result is not None and hook_name in HOOK_DRAIN_EVENTS:
+            await embedding_service.embed_memories_best_effort(
+                session, result.created_memory_ids
+            )
+
     try:
         await asyncio.wait_for(
-            extraction_service.run_inline_extraction(
-                session,
-                project_id=project_id,
-                limit=limit,
-                # Stop claiming early so the job in progress can finish.
-                time_budget_seconds=remaining * 0.7,
-            ),
+            _work(),
             timeout=remaining,
         )
     except Exception as exc:
@@ -327,6 +348,7 @@ async def process_hook(
 
     output: dict[str, Any] | None = None
     if result.include_context:
+        await _expire_due(session, project_id)
         output = await _context_output(session, project_id, result.hook_name)
 
     event_ids: list[str] = []

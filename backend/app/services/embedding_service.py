@@ -129,6 +129,21 @@ async def embed_memory_best_effort(
         return False
 
 
+async def embed_memories_best_effort(
+    session: AsyncSession, memory_ids: Sequence[uuid.UUID]
+) -> int:
+    """Embed newly extracted memories; stop at the first failure.
+
+    Anything left over is picked up by ``embed_pending_memories``.
+    """
+    embedded = 0
+    for memory_id in memory_ids:
+        if not await embed_memory_best_effort(session, memory_id):
+            break
+        embedded += 1
+    return embedded
+
+
 async def embed_pending_memories(
     session: AsyncSession,
     project_id: uuid.UUID,

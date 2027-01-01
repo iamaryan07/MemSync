@@ -46,7 +46,14 @@ from app.schemas.memory import (
     MemoryUpdate,
 )
 from app.schemas.processing_job import ProcessingJobStatus
+from app.schemas.llm_conflict import (
+    ConflictLLMAnalysisResponse,
+    ConflictLLMDetectionResponse,
+)
+from app.services.embedding_service import EmbeddingBackfillResult
 from app.services import (
+    conflict_llm_service,
+    embedding_service,
     conflict_service,
     consolidation_service,
     context_service,
@@ -64,6 +71,9 @@ MANAGEMENT_TOOL_NAMES: tuple[str, ...] = (
     "get_processing_status",
     "process_pending_extraction",
     "detect_conflicts",
+    "detect_conflicts_with_llm",
+    "analyze_conflict",
+    "embed_pending_memories",
     "list_conflicts",
     "get_conflict",
     "resolve_conflict",
@@ -154,15 +164,18 @@ def register_management_tools(
         content: Annotated[str, Field(min_length=1)] | None = None,
         memory_type: MemoryType | None = None,
         expected_version: Annotated[int, Field(ge=1)] | None = None,
+        user_confirmed: bool = False,
     ) -> MemoryRead:
         """Update an existing memory, keeping the previous version. Pass
-        expected_version to reject the write if someone else changed it."""
+        expected_version to reject the write if someone else changed it. Set
+        user_confirmed only if the user stated or approved the new text."""
         async with translated_tool_errors():
             data = MemoryUpdate(
                 title=title,
                 content=content,
                 memory_type=memory_type,
                 expected_version=expected_version,
+                user_confirmed=user_confirmed,
             )
             async with session_scope_provider() as session:
                 return await management_service.update_project_memory(
@@ -239,6 +252,44 @@ def register_management_tools(
                     project_id,
                     memory_id=memory_id,
                     auto_resolve=auto_resolve,
+                )
+
+    @server.tool()
+    async def detect_conflicts_with_llm(
+        project_id: uuid.UUID,
+    ) -> ConflictLLMDetectionResponse:
+        """Ask the configured LLM about reworded contradictions. Slow. Found
+        pairs are only marked disputed; nothing is resolved."""
+        async with translated_tool_errors():
+            async with session_scope_provider() as session:
+                return await conflict_llm_service.detect_conflicts_with_llm(
+                    session, project_id
+                )
+
+    @server.tool()
+    async def analyze_conflict(
+        project_id: uuid.UUID, conflict_id: uuid.UUID
+    ) -> ConflictLLMAnalysisResponse:
+        """Get the configured LLM's validated, advisory opinion on a conflict.
+        Nothing is changed; apply a decision with resolve_conflict."""
+        async with translated_tool_errors():
+            async with session_scope_provider() as session:
+                return await conflict_llm_service.analyze_conflict_with_llm(
+                    session, conflict_id, project_id=project_id
+                )
+
+    @server.tool()
+    async def embed_pending_memories(
+        project_id: uuid.UUID,
+        limit: Annotated[
+            int, Field(ge=1, le=embedding_service.MAX_BACKFILL_LIMIT)
+        ] = 100,
+    ) -> EmbeddingBackfillResult:
+        """Embed memories that have no vector for the configured provider."""
+        async with translated_tool_errors():
+            async with session_scope_provider() as session:
+                return await embedding_service.embed_pending_memories(
+                    session, project_id, limit=limit
                 )
 
     @server.tool()

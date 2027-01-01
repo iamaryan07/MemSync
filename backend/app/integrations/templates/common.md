@@ -28,6 +28,16 @@ the reason, and `source_agent` set to your agent name, when you:
   (`note` or `convention`);
 - fix a notable bug: symptom, cause and solution (`bugfix`).
 
+Set `user_confirmed` to `true` only when the user stated or explicitly approved
+the knowledge. Leave it `false` for your own choices and conclusions.
+
+### Store each thing once
+
+Record a decision or fix in exactly one way: `save_memory`, a line in your
+final reply, or `record_event` (the last two are described below). After
+`save_memory`, do not also call `record_event` or write a line about the same
+thing, and never record an event just to note that you saved a memory.
+
 ### Avoid noise
 
 - Search before saving and do not save the same knowledge twice.
@@ -44,3 +54,16 @@ When a decision changes, do not leave two active memories that disagree:
   one with `to_status` `superseded` and `replacement_memory_id`.
 
 If a MemSync tool fails or is unavailable, continue the task and mention it.
+
+### Mark decisions and fixes in your final reply
+
+Only for a decision or bug fix that you did **not** store with `save_memory`.
+Where MemSync hooks are installed, end your reply with one line for each; they
+become memory candidates for review:
+
+- `Decision: <what was decided and why>`
+- `Fixed: <symptom, cause and solution>`
+
+Without hooks, call `record_event` once for each instead (`event_type`
+`decision_recorded` with payload `{"decision": "..."}`, or `error_resolved`
+with `{"error": "...", "resolution": "..."}`).

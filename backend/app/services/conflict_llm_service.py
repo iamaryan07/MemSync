@@ -31,14 +31,25 @@ from app.providers.llm import (
     LLMResponse,
     build_llm_provider,
 )
+from app.schemas.conflict import ConflictDetectedBy
 from app.schemas.llm_conflict import (
     ConflictLLMAnalysisResponse,
+    ConflictLLMDetectionResponse,
     LLMConflictProposal,
     LLMConflictRecommendation,
 )
+from app.schemas.memory import MemoryCategory
+from app.services import conflict_service
 from app.services.deduplication_service import normalize_memory_content
+from app.services.project_service import get_project
 
 MAX_VALIDATION_ERROR_LENGTH = 1000
+MAX_LLM_SCAN = 200
+MAX_LLM_PAIRS = 20
+_COMMON_WORDS = frozenset(
+    "a an and are as at be by for from in is it of on or that the this to "
+    "use used uses we with".split()
+)
 MAX_PROMPT_TEXT_LENGTH = 20000
 MAX_PROVIDER_ERROR_LENGTH = 2000
 
@@ -378,8 +389,107 @@ async def analyze_conflict_with_llm(
     )
 
 
+async def detect_conflicts_with_llm(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    provider: LLMProvider | None = None,
+    settings: Settings | None = None,
+    max_pairs: int = MAX_LLM_PAIRS,
+) -> ConflictLLMDetectionResponse:
+    """Ask the LLM about reworded pairs the deterministic rules cannot see.
+
+    A validated "these conflict" answer only records an unresolved conflict
+    (both sides disputed). The LLM never resolves or supersedes anything.
+    """
+    await get_project(session, project_id)
+    settings = settings or get_settings()
+    provider = provider or build_llm_provider(settings)
+    if provider is None:
+        raise InvalidDataError("LLM provider is disabled or unavailable.")
+
+    memories = list(
+        (
+            await session.execute(
+                select(Memory)
+                .where(
+                    Memory.project_id == project_id,
+                    Memory.deleted_at.is_(None),
+                    Memory.status.in_(("active", "candidate")),
+                    Memory.category != MemoryCategory.EPISODIC.value,
+                )
+                .order_by(Memory.created_at.desc(), Memory.id)
+                .limit(MAX_LLM_SCAN)
+            )
+        ).scalars()
+    )
+    known = {
+        frozenset(pair)
+        for pair in (
+            await session.execute(
+                select(
+                    MemoryConflict.older_memory_id, MemoryConflict.newer_memory_id
+                ).where(MemoryConflict.project_id == project_id)
+            )
+        ).all()
+    }
+    words = {
+        m.id: set(normalize_memory_content(m.content).split()) - _COMMON_WORDS
+        for m in memories
+    }
+    scored = []
+    for index, newer in enumerate(memories):
+        for older in memories[index + 1 :]:
+            shared = len(words[newer.id] & words[older.id])
+            if (
+                shared
+                and older.category == newer.category
+                and frozenset({older.id, newer.id}) not in known
+            ):
+                union = len(words[newer.id] | words[older.id])
+                scored.append((shared / union, older, newer))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    await session.commit()  # no open transaction during provider calls
+
+    checked, errors, found = 0, [], []
+    disputed: set[uuid.UUID] = set()
+    for _, older, newer in scored[:max_pairs]:
+        if older.id in disputed or newer.id in disputed:
+            continue
+        try:
+            proposal = await propose_conflict_analysis_with_provider(
+                provider,
+                project_id=project_id,
+                older_memory=older,
+                newer_memory=newer,
+            )
+        except InvalidDataError as exc:
+            errors.append(_safe_error(exc, limit=MAX_VALIDATION_ERROR_LENGTH))
+            continue
+        checked += 1
+        if not proposal.is_conflict:
+            continue
+        found.append(
+            await conflict_service.record_conflict(
+                session,
+                project_id,
+                older.id,
+                newer.id,
+                conflict_type=proposal.conflict_type,
+                detected_by=ConflictDetectedBy.LLM,
+                reason=proposal.reason,
+                confidence=proposal.confidence,
+            )
+        )
+        disputed.update((older.id, newer.id))
+    return ConflictLLMDetectionResponse(
+        project_id=project_id, checked_pairs=checked, conflicts=found, errors=errors
+    )
+
+
 __all__ = [
     "analyze_conflict_with_llm",
+    "detect_conflicts_with_llm",
     "build_conflict_llm_request",
     "propose_conflict_analysis_with_provider",
     "validate_llm_conflict_proposal",

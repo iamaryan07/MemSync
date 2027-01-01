@@ -13,7 +13,7 @@ from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.conflict import ConflictType
+from app.schemas.conflict import ConflictRead, ConflictType
 
 MAX_EVIDENCE_PER_PROPOSAL = 10
 MAX_REASON_LENGTH = 2000
@@ -82,3 +82,12 @@ class ConflictLLMAnalysisResponse(BaseModel):
     proposal: LLMConflictProposal | None = None
     validation_error: str | None = None
     applied: bool = False
+
+
+class ConflictLLMDetectionResponse(BaseModel):
+    """Conflicts recorded by one explicit LLM detection pass."""
+
+    project_id: uuid.UUID
+    checked_pairs: int
+    conflicts: list[ConflictRead]
+    errors: list[str] = Field(default_factory=list)

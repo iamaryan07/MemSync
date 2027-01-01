@@ -73,6 +73,9 @@ class MemoryCreate(BaseModel):
     memory_type: MemoryType = MemoryType.NOTE
     source_agent: str | None = Field(default=None, max_length=50)
     source_event_id: uuid.UUID | None = None
+    #: Whether the user stated or approved this. When omitted, only a save with
+    #: no agent behind it counts as confirmed.
+    user_confirmed: bool | None = None
 
     @field_validator("source_agent")
     @classmethod
@@ -97,6 +100,8 @@ class MemoryUpdate(BaseModel):
     content: str | None = Field(default=None, min_length=1)
     memory_type: MemoryType | None = None
     expected_version: int | None = Field(default=None, ge=1)
+    #: None keeps the flag. False applies only if the title or content changes.
+    user_confirmed: bool | None = None
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> MemoryUpdate:

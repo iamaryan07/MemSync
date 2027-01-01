@@ -77,7 +77,9 @@ _TERMINAL = {MemoryStatus.SUPERSEDED.value, MemoryStatus.EXPIRED.value}
 _VERIFICATION_RANK = {"unverified": 0, "corroborated": 1, "user_confirmed": 2}
 
 _NEGATIONS = frozenset({"not", "never", "no"})
-_FILLER = frozenset({"a", "an", "the", "do", "does", "did", "longer"})
+_FILLER = frozenset(
+    {"a", "an", "the", "do", "does", "did", "longer", "now", "currently"}
+)
 _EXCLUSIVE_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"postgresql", "postgres", "mysql", "mariadb", "sqlite", "mongodb"}),
     frozenset({"fastapi", "flask", "django", "express"}),
@@ -102,6 +104,10 @@ _VALUE_WORDS = frozenset(
 _MIGRATION_RE = re.compile(
     r"(?P<subject>.+?) (?:(?:has|have|wa|is|been) )*"
     r"(?:migrated|switched|moved|changed) (?:from \S+ )?to (?P<value>\S+)"
+)
+_FROM_TO_RE = re.compile(
+    r"(?:we |i )?(?:(?:have|has) )?(?:migrated|switched|moved|changed) "
+    r"(?P<subject>.+?) from (?P<old>\S+) to (?P<value>\S+)"
 )
 _USAGE_RE = re.compile(r"(?P<subject>.+?) (?:use|run on) (?P<value>\S+)")
 
@@ -158,6 +164,15 @@ def _is_replacement(first: list[str], second: list[str]) -> bool:
             and migration
             and usage["subject"] == migration["subject"]
             and _exclusive(usage["value"], migration["value"])
+        ):
+            return True
+        moved = _FROM_TO_RE.fullmatch(" ".join(migration_tokens))
+        if (
+            usage
+            and moved
+            and usage["subject"] == moved["subject"]
+            and usage["value"] == moved["old"]
+            and _exclusive(moved["old"], moved["value"])
         ):
             return True
     return False

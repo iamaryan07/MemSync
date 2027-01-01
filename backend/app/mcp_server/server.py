@@ -143,6 +143,15 @@ def create_mcp_server(
         memory_type: MemoryType = MemoryType.NOTE,
         source_agent: str | None = None,
         source_event_id: uuid.UUID | None = None,
+        user_confirmed: Annotated[
+            bool,
+            Field(
+                description=(
+                    "True only if the user stated or explicitly approved this "
+                    "knowledge; false for your own conclusions."
+                )
+            ),
+        ] = False,
     ) -> MemoryRead:
         """Explicitly save a memory in a project. The memory is independent of
         the agent that created it; provenance (source agent and/or source event)
@@ -158,6 +167,7 @@ def create_mcp_server(
                         memory_type=memory_type,
                         source_agent=source_agent,
                         source_event_id=source_event_id,
+                        user_confirmed=user_confirmed,
                     ),
                 )
                 return MemoryRead.model_validate(memory)

@@ -113,7 +113,11 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
         confidence=1.0,
         importance=0.5,
         extraction_method=ExtractionMethod.EXPLICIT.value,
-        user_confirmed=True,
+        user_confirmed=(
+            data.user_confirmed
+            if data.user_confirmed is not None
+            else data.source_agent is None
+        ),
         source_agent_id=source_agent_id,
         source_event_id=source_event_id,
         source_session_id=source_session_id,
@@ -235,12 +239,20 @@ async def update_memory(
             else memory.category
         )
 
-        if (new_title, new_content, new_type, new_category) != (
+        # A confirmation covers the text the user saw, not a later rewrite.
+        reworded = (new_title, new_content) != (memory.title, memory.content)
+        new_confirmed = memory.user_confirmed
+        if data.user_confirmed or (data.user_confirmed is False and reworded):
+            new_confirmed = data.user_confirmed
+
+        if (new_title, new_content, new_type, new_category, new_confirmed) != (
             memory.title,
             memory.content,
             memory.memory_type,
             memory.category,
+            memory.user_confirmed,
         ):
+            memory.user_confirmed = new_confirmed
             memory.title = new_title
             memory.content = new_content
             memory.memory_type = new_type
